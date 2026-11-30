@@ -8,7 +8,11 @@
 - **Connection** — `sshHost`, `remoteDir`, `windowHost`.
 - **Windows** — the `terminals` list (one bundle id per line), `tickMs`,
   `dumpCacheMs`.
-- **MQTT** — host, port, user, password and the topic prefix.
+- **MQTT** — host, port, user, password and the topic prefix. The host may carry
+  a scheme and a port (`mqtts://broker.example:8883`); a port given there wins
+  over the port field, even a filled one. `mqtt.ca` is not in the form — set it
+  in `config.yaml` by hand; a save leaves it untouched. See
+  [deploy.md](deploy.md#mqtt-configuration).
 
 Every key is documented in `config.example.yml`.
 

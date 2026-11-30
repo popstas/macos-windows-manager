@@ -149,6 +149,9 @@ including the `/windows` suffix — unlike `mqtt.base` in the picker's config,
 which is the bare machine prefix. Copying one into the other subscribes the Mac
 to someone else's topics.
 
+For a broker behind TLS, put the scheme in `mqtt.host`:
+`mqtts://broker.example`. A bare name connects in plain text.
+
 State files (`state.json`, `snapshots.json`) live under
 `~/.local/state/macos-windows-manager/` and are configurable through the
 `state:` block.

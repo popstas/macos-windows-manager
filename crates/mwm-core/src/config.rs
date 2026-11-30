@@ -7,8 +7,16 @@
 /// ни аргументов командной строки, а argv виден в списке процессов.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MqttConfig {
+    /// Голое имя брокера: схема и порт из `mqtt.host` сюда не доезжают, их
+    /// разбирает `parse_address`.
     pub host: String,
     pub port: u16,
+    /// `mqtts://` в адресе. Голое имя — открытый текст, как было до TLS:
+    /// машина в домашней сети ходит к брокеру напрямую, и ей ничего не меняется.
+    pub tls: bool,
+    /// Путь к PEM-файлу корня, которому одному и доверять. Пусто — набор
+    /// корней Mozilla, вшитый в бинарь (см. `transport` в `src-tauri/src/mqtt.rs`).
+    pub ca: String,
     pub user: String,
     pub password: String,
     /// Префикс топиков этой машины. Подписка идёт на `<base>/#`.
@@ -118,6 +126,52 @@ pub fn default_terminals() -> Vec<String> {
     ]
 }
 
+/// Разобранный `mqtt.host`.
+#[derive(Debug, Default)]
+struct Address {
+    host: String,
+    tls: bool,
+    port: Option<u16>,
+}
+
+/// `mqtt.host` → адрес брокера: голое имя, `mqtt://имя[:порт]` или
+/// `mqtts://имя[:порт]`.
+///
+/// Схема нужна ради машины вне дома: брокер выставлен наружу только через TLS,
+/// а у голого имени схемы нет. Правило одно на всю связку — пикер
+/// (`parse_address` в его `mqtt.rs`), windows11-manager и windows-mqtt, — и
+/// расходиться им нельзя: один конфиг брокера у человека переписывается из
+/// одной программы в другую. До 2026-11-29 трекер схемы не знал вовсе и
+/// отдавал строку `mqtts://…:8883` сокету как имя хоста — молчаливый
+/// `Network timeout` каждые десять секунд.
+///
+/// `None` — форма, которую мы не понимаем: чужая схема, логин в адресе, путь,
+/// негодный порт. Брокер тогда выключен, а не подключён «как получилось».
+fn parse_address(raw: &str) -> Option<Address> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (tls, rest) = match raw.find("://") {
+        None => (false, raw),
+        Some(i) => match raw[..i].to_ascii_lowercase().as_str() {
+            "mqtt" => (false, &raw[i + 3..]),
+            "mqtts" => (true, &raw[i + 3..]),
+            _ => return None,
+        },
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port.parse::<u16>().ok().filter(|p| *p != 0)?)),
+        None => (rest, None),
+    };
+    let bad = |c: char| c.is_whitespace() || "/@?#:[]".contains(c);
+    if host.is_empty() || host.contains(bad) {
+        return None;
+    }
+    Some(Address { host: host.to_string(), tls, port })
+}
+
 /// Разобрать конфиг, подставив умолчания всему, чего в нём нет.
 ///
 /// Испорченный файл стоит настроек, а не запуска: трекер без настроек хотя бы
@@ -204,13 +258,23 @@ pub fn parse_config(text: &str, hostname: &str) -> Config {
             .trim()
             .to_string()
     };
+    let field_port = mqtt_map
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|p| *p != 0);
+    // Непонятый адрес — пустой хост, то есть выключенный брокер (см.
+    // `parse_address`); порт тогда не важен, но остаётся осмысленным.
+    let address = parse_address(&mqtt_text("host")).unwrap_or_default();
+    let default_port = if address.tls { 8883 } else { 1883 };
     let mqtt = MqttConfig {
-        host: mqtt_text("host"),
-        port: mqtt_map
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u16::try_from(v).ok())
-            .unwrap_or(1883),
+        host: address.host,
+        // Порт из адреса старше поля `port`, поле — старше умолчания схемы.
+        // Иначе `host: mqtts://…:8883` рядом со старым `port: 1883`, оставшимся
+        // от открытого текста, увёл бы TLS на порт без TLS.
+        port: address.port.or(field_port).unwrap_or(default_port),
+        tls: address.tls,
+        ca: mqtt_text("ca"),
         user: mqtt_text("user"),
         password: mqtt_map
             .get("password")
@@ -291,6 +355,9 @@ pub fn parse_config(text: &str, hostname: &str) -> Config {
 /// файл; форма показывает пустое поле и шлёт его, лишь когда в него что-то
 /// ввели.
 pub fn to_json(cfg: &Config) -> serde_json::Value {
+    // Схема возвращается в адрес: отдельного ключа у TLS в конфиге нет, и без
+    // неё `mqtts://` прочитался бы обратно открытым текстом.
+    let scheme = if cfg.mqtt.tls { "mqtts://" } else { "" };
     serde_json::json!({
         "sshHost": cfg.ssh_host,
         "remoteDir": cfg.remote_dir,
@@ -299,8 +366,9 @@ pub fn to_json(cfg: &Config) -> serde_json::Value {
         "tickMs": cfg.tick_ms,
         "dumpCacheMs": cfg.dump_cache_ms,
         "mqtt": {
-            "host": cfg.mqtt.host,
+            "host": format!("{scheme}{}", cfg.mqtt.host),
             "port": cfg.mqtt.port,
+            "ca": cfg.mqtt.ca,
             "user": cfg.mqtt.user,
             "base": cfg.mqtt.base,
         },
@@ -518,6 +586,61 @@ mod tests {
         assert!(c.mqtt.is_configured());
     }
 
+    fn mqtt_at(host: &str, port: Option<u16>) -> MqttConfig {
+        let port = port.map(|p| format!("  port: {p}\n")).unwrap_or_default();
+        parse_config(&format!("mqtt:\n  host: \"{host}\"\n{port}  base: home\n"), "mac-host").mqtt
+    }
+
+    #[test]
+    fn bare_host_stays_plain_text() {
+        let m = mqtt_at("broker.example", None);
+        assert_eq!((m.host.as_str(), m.port, m.tls), ("broker.example", 1883, false));
+    }
+
+    #[test]
+    fn mqtts_scheme_turns_tls_on_with_its_port() {
+        let m = mqtt_at("mqtts://broker.example", None);
+        assert_eq!((m.host.as_str(), m.port, m.tls), ("broker.example", 8883, true));
+        let m = mqtt_at("mqtt://broker.example", None);
+        assert_eq!((m.host.as_str(), m.port, m.tls), ("broker.example", 1883, false));
+    }
+
+    // Ровно так был записан конфиг на маке 2026-11-29: новый адрес со схемой и
+    // портом, рядом — старый `port: 1883` от открытого текста.
+    #[test]
+    fn port_in_address_beats_the_port_field() {
+        let m = mqtt_at("mqtts://broker.example:8883", Some(1883));
+        assert_eq!((m.host.as_str(), m.port, m.tls), ("broker.example", 8883, true));
+        let m = mqtt_at("mqtts://broker.example", Some(9883));
+        assert_eq!(m.port, 9883, "поле порта старше умолчания схемы");
+    }
+
+    #[test]
+    fn unknown_address_forms_disable_the_broker() {
+        for bad in [
+            "ws://broker.example",
+            "mqtts://user:secret@broker.example",
+            "mqtts://broker.example/path",
+            "mqtts://broker.example?x=1",
+            "mqtts://broker.example:99999",
+            "mqtts://broker.example:0",
+            "mqtts://broker.example:port",
+            "mqtts://",
+            "broker example",
+        ] {
+            assert!(!mqtt_at(bad, None).is_configured(), "{bad} не должен включать брокер");
+        }
+    }
+
+    #[test]
+    fn ca_path_is_read_as_text() {
+        let c = parse_config(
+            "mqtt:\n  host: mqtts://broker.example\n  base: home\n  ca: \" /etc/ca.pem \"\n",
+            "mac-host",
+        );
+        assert_eq!(c.mqtt.ca, "/etc/ca.pem");
+    }
+
     #[test]
     fn ssh_host_survives_a_broken_mqtt_block() {
         let c = parse_config("sshHost: remote-host\nmqtt: \"not-a-map\"\n", "mac-host");
@@ -619,6 +742,16 @@ mod tests {
         // только глазами на маке.
         let src = parse_config(
             "sshHost: remote-host\nremoteDir: /custom\nwindowHost: my-mac\ntickMs: 5000\ndumpCacheMs: 30000\nterminals:\n  - com.apple.Terminal\nmqtt:\n  host: broker.lan\n  port: 8883\n  user: picker\n  base: home/room/mac/windows\nfeatures:\n  snapshots: false\n",
+            "mac-host",
+        );
+        let text = serde_yaml::to_string(&to_json(&src)).unwrap();
+        assert_eq!(parse_config(&text, "mac-host"), src);
+    }
+
+    #[test]
+    fn to_json_keeps_the_tls_address() {
+        let src = parse_config(
+            "mqtt:\n  host: mqtts://broker.example:9883\n  port: 1883\n  ca: /etc/ca.pem\n  base: home\n",
             "mac-host",
         );
         let text = serde_yaml::to_string(&to_json(&src)).unwrap();

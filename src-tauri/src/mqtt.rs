@@ -12,7 +12,8 @@
 use mwm_core::config::MqttConfig;
 use mwm_core::mwm_log;
 use mwm_core::request::{command_from_topic, parse_request, Request};
-use rumqttc::{Client, Event, MqttOptions, Packet, QoS};
+use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use rumqttc::{Client, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -55,6 +56,32 @@ pub fn spawn(cfg: &MqttConfig, tx: Sender<Request>) -> Link {
     Link { live }
 }
 
+/// Транспорт соединения: открытый TCP или TLS.
+///
+/// Для TLS без `ca` — набор корней Mozilla, вшитый в бинарь (`webpki-roots`),
+/// а не системное хранилище, которое берёт `TlsConfiguration::default()`: сбой
+/// чтения хранилища у `rumqttc` кончается `expect`, то есть паникой потока.
+/// Набор тот же, что у пикера, — один адрес брокера ведёт себя одинаково в
+/// обеих программах.
+///
+/// С `ca` доверяем только ему, и нечитаемый файл — отказ: откат на общий набор
+/// молча отменил бы то, ради чего файл назван.
+fn transport(cfg: &MqttConfig) -> Result<Transport, String> {
+    if !cfg.tls {
+        return Ok(Transport::Tcp);
+    }
+    if !cfg.ca.is_empty() {
+        let ca = std::fs::read(&cfg.ca).map_err(|e| format!("mqtt.ca {}: {e}", cfg.ca))?;
+        return Ok(Transport::Tls(TlsConfiguration::Simple { ca, alpn: None, client_auth: None }));
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Transport::Tls(TlsConfiguration::Rustls(Arc::new(config))))
+}
+
 fn run(cfg: MqttConfig, tx: Sender<Request>, live: Arc<AtomicBool>) {
     let base = cfg.base.clone();
     let filter = format!("{base}/#");
@@ -64,6 +91,17 @@ fn run(cfg: MqttConfig, tx: Sender<Request>, live: Arc<AtomicBool>) {
         if !cfg.user.is_empty() {
             opts.set_credentials(&cfg.user, &cfg.password);
         }
+        // Внутри цикла, а не до него: файл `mqtt.ca`, появившийся позже,
+        // подхватывается следующей попыткой, без перезапуска трекера.
+        match transport(&cfg) {
+            Ok(t) => opts.set_transport(t),
+            Err(e) => {
+                mwm_log!("mqtt transport failed: {e}");
+                live.store(false, Ordering::Relaxed);
+                std::thread::sleep(RETRY);
+                continue;
+            }
+        };
         let (client, mut connection) = Client::new(opts, 16);
         if let Err(e) = client.subscribe(&filter, QoS::AtMostOnce) {
             mwm_log!("subscribe failed: {e}");
@@ -102,5 +140,52 @@ fn run(cfg: MqttConfig, tx: Sender<Request>, live: Arc<AtomicBool>) {
         }
         live.store(false, Ordering::Relaxed);
         std::thread::sleep(RETRY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mwm_core::config::parse_config;
+
+    fn mqtt_at(host: &str) -> MqttConfig {
+        parse_config(&format!("mqtt:\n  host: \"{host}\"\n  base: home\n"), "mac-host").mqtt
+    }
+
+    #[test]
+    fn plain_address_stays_on_tcp() {
+        for host in ["broker.example", "mqtt://broker.example"] {
+            assert!(matches!(transport(&mqtt_at(host)).unwrap(), Transport::Tcp), "{host}");
+        }
+    }
+
+    #[test]
+    fn tls_without_ca_trusts_the_bundled_roots() {
+        assert!(matches!(
+            transport(&mqtt_at("mqtts://broker.example")).unwrap(),
+            Transport::Tls(TlsConfiguration::Rustls(_))
+        ));
+    }
+
+    // С `ca` доверяем только ему, а нечитаемый файл — отказ: откат на общий
+    // набор молча отменил бы то, ради чего файл назван.
+    #[test]
+    fn tls_with_ca_trusts_only_that_file() {
+        let dir = std::env::temp_dir().join(format!("mwm-mqtt-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n").unwrap();
+        let mut cfg = mqtt_at("mqtts://broker.example");
+        cfg.ca = ca.to_string_lossy().into_owned();
+        match transport(&cfg).unwrap() {
+            Transport::Tls(TlsConfiguration::Simple { ca: pem, .. }) => {
+                assert!(pem.starts_with(b"-----BEGIN CERTIFICATE-----"));
+            }
+            _ => panic!("ждали TLS с корнем из файла"),
+        }
+        cfg.ca = dir.join("missing.pem").to_string_lossy().into_owned();
+        let err = transport(&cfg).err().expect("нечитаемый ca — отказ");
+        assert!(err.contains("missing.pem"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

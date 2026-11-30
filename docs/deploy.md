@@ -54,18 +54,36 @@ never connects and `focus` stays false on a healthy broker — see
 ## MQTT configuration
 
 The tracker's config lives at `~/.config/macos-windows-manager/config.yaml`.
-Its `mqtt:` block takes `host`, `port`, `user`, `password`, `base`. Without the
+Its `mqtt:` block takes `host`, `port`, `ca`, `user`, `password`, `base`. Without the
 block the tracker still lists windows and writes the file, but does not
 subscribe and does not advertise that it can raise a window.
 
 ```yaml
 mqtt:
-  host: broker.lan
-  port: 8883
+  host: mqtts://broker.example
   user: picker
   password: secret
   base: home/room/mac/windows
 ```
+
+`host` takes three forms, the same ones the picker understands:
+
+| `host` | Connection | Default port |
+|---|---|---|
+| `broker.example` | plain text | 1883 |
+| `mqtt://broker.example[:port]` | plain text | 1883 |
+| `mqtts://broker.example[:port]` | TLS | 8883 |
+
+A port in `host` wins over the `port` field, and the field wins over the
+default. `port: 8883` next to a bare name does not turn TLS on — only the scheme
+does. An address in any other form (another scheme, a login or a path in it, a
+bad port) switches the broker off, with no line in the log.
+
+Over TLS the tracker trusts the Mozilla roots built into the app, not the system
+keychain. For a broker with a private CA, set `ca` to the absolute path of its
+PEM file (`~` is not expanded): then only that file is trusted. If it cannot be
+read, the tracker logs `mqtt transport failed`, does not connect, and tries again
+in five seconds — it never falls back to the built-in roots.
 
 `base` is this machine's topic prefix (the subscription is `<base>/#`), and it
 **must differ between machines**: an identical `base` on the Mac and the Windows
