@@ -82,9 +82,17 @@ terminals:
 # neither a frontend nor command-line arguments, and argv is visible in the
 # process list.
 # mqtt:
-#   host: broker.lan
-#   # Default 1883.
-#   port: 8883
+#   # A bare name or `mqtt://name[:port]` is plain text, `mqtts://name[:port]` is
+#   # TLS. Any other form (another scheme, a login or a path in the address, a bad
+#   # port) switches the broker off.
+#   host: mqtts://broker.example
+#   # A port in `host` wins over this one. Default: 1883, or 8883 with `mqtts://`.
+#   # port: 8883
+#   # Absolute path to a PEM file with the only root certificate to trust. By
+#   # default the Mozilla roots built into the app are trusted; the system
+#   # keychain is never consulted. An unreadable file means no connection: there
+#   # is no fallback to the built-in roots. Only used with `mqtts://`.
+#   # ca: /Users/you/.config/macos-windows-manager/ca.pem
 #   user: picker
 #   password: secret
 #   # Topic prefix of this machine; the subscription goes to `<base>/#`. It has
