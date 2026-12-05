@@ -93,8 +93,8 @@ fn run(cfg: MqttConfig, tx: Sender<Request>, live: Arc<AtomicBool>) {
         }
         // Внутри цикла, а не до него: файл `mqtt.ca`, появившийся позже,
         // подхватывается следующей попыткой, без перезапуска трекера.
-        match transport(&cfg) {
-            Ok(t) => opts.set_transport(t),
+        let transport = match transport(&cfg) {
+            Ok(t) => t,
             Err(e) => {
                 mwm_log!("mqtt transport failed: {e}");
                 live.store(false, Ordering::Relaxed);
@@ -102,6 +102,7 @@ fn run(cfg: MqttConfig, tx: Sender<Request>, live: Arc<AtomicBool>) {
                 continue;
             }
         };
+        opts.set_transport(transport);
         let (client, mut connection) = Client::new(opts, 16);
         if let Err(e) = client.subscribe(&filter, QoS::AtMostOnce) {
             mwm_log!("subscribe failed: {e}");
