@@ -239,17 +239,8 @@ impl Tracker {
                 }
                 continue;
             }
-            if let Some(sid) = index.get(&key) {
-                // Первая привязка окна — тот единственный момент, когда индекс
-                // заведомо снят до сессии, которая в этом окне работает: окно
-                // только что открыли. Тёзка при этом находится (вчерашняя
-                // сессия с тем же именем), поэтому `unresolved` молчит, и
-                // попросить свежий дамп больше некому.
-                if t.session_id.is_none() {
-                    self.just_bound.push(key.clone());
-                }
-                t.session_id = Some(sid.id.clone());
-            } else if !key.is_empty() {
+            let indexed = index.get(&key).map(|s| s.id.clone());
+            if indexed.is_none() && !key.is_empty() {
                 // Заголовок устоялся, а сессии под него нет — значит, дамп
                 // пора освежить. Ходить за ним на каждом такте незачем: он
                 // меняется на каждый ответ агента.
@@ -260,33 +251,41 @@ impl Tracker {
                 // перестань спрашивать — строка навсегда осталась бы на
                 // прошлой сессии, а работающая не была бы видна вовсе.
                 self.unresolved.push(key.clone());
-                // Окно без привязки, а индекс заголовка не знает: откат на
-                // слоты, тем же правилом, что `resolveSession` у
-                // windows11-manager, — слот с тем же заголовком, побеждает
-                // виденный последним. Привязка живёт в памяти по номеру окна,
-                // а номер теряется на перезапуске трекера и на гашении экрана
-                // (окна приезжают новыми элементами). Вернуть её мог только
-                // индекс, а сессию с мёртвым процессом за пределом `--limit`
-                // в дампе держит одна запись окна: пропала привязка — пропала
-                // и запись, и окно оставалось ничьим навсегда.
-                //
-                // Слоты переживают перезапуск (`load_slots`), поэтому откат
-                // работает и там. Попасть так можно и во вчерашнюю тёзку,
-                // поэтому окно считается привязанным впервые: `just_bound`
-                // освежит дамп безусловно, и если работающая сессия там есть,
-                // следующий такт уведёт окно к ней веткой выше.
-                if t.session_id.is_none() {
-                    let from_slot = self
-                        .slots
-                        .iter()
-                        .filter(|(_, s)| s.title == key)
-                        .max_by_key(|(sid, s)| (s.last_seen_ms, sid.as_str()))
-                        .map(|(sid, _)| sid.clone());
-                    if let Some(sid) = from_slot {
-                        self.just_bound.push(key.clone());
-                        t.session_id = Some(sid);
-                    }
+            }
+            // Окно без привязки, а индекс заголовка не знает: откат на
+            // слоты, тем же правилом, что `resolveSession` у
+            // windows11-manager, — слот с тем же заголовком, побеждает
+            // виденный последним. Привязка живёт в памяти по номеру окна,
+            // а номер теряется на перезапуске трекера и на гашении экрана
+            // (окна приезжают новыми элементами). Вернуть её мог только
+            // индекс, а сессию с мёртвым процессом за пределом `--limit`
+            // в дампе держит одна запись окна: пропала привязка — пропала
+            // и запись, и окно оставалось ничьим навсегда.
+            //
+            // Слоты переживают перезапуск (`load_slots`), поэтому откат
+            // работает и там. Попасть так можно и во вчерашнюю тёзку, и
+            // `just_bound` ниже освежит дамп безусловно: если работающая
+            // сессия там есть, следующий такт уведёт окно к ней по индексу.
+            let found = indexed.or_else(|| {
+                if t.session_id.is_some() || key.is_empty() {
+                    return None;
                 }
+                self.slots
+                    .iter()
+                    .filter(|(_, s)| s.title == key)
+                    .max_by_key(|(sid, s)| (s.last_seen_ms, sid.as_str()))
+                    .map(|(sid, _)| sid.clone())
+            });
+            if let Some(sid) = found {
+                // Первая привязка окна — тот единственный момент, когда индекс
+                // заведомо снят до сессии, которая в этом окне работает: окно
+                // только что открыли. Тёзка при этом находится (вчерашняя
+                // сессия с тем же именем), поэтому `unresolved` молчит, и
+                // попросить свежий дамп больше некому.
+                if t.session_id.is_none() {
+                    self.just_bound.push(key.clone());
+                }
+                t.session_id = Some(sid);
             }
             let Some(sid) = t.session_id.clone() else { continue };
             let slot = self.slots.entry(sid.clone()).or_default();
@@ -469,6 +468,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     const SID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    /// Вчерашняя тёзка `SID`: тот же заголовок, другая сессия.
+    const OLD: &str = "bbbbbbbb-1111-2222-3333-444444444444";
 
     fn index(pairs: &[(&str, &str)]) -> BTreeMap<String, crate::index::SessionRef> {
         pairs
@@ -723,21 +724,13 @@ mod tests {
         // раздаётся снова. Побеждает тот, кого видели последним, — как у
         // windows11-manager. Порядок слотов взят в обе стороны, иначе тест
         // доказывал бы порядок обхода, а не правило.
-        const OLD: &str = "bbbbbbbb-1111-2222-3333-444444444444";
-        for (first, second) in [(OLD, SID), (SID, OLD)] {
+        let old = (OLD, 5_000);
+        let new = (SID, 9_000);
+        for pair in [[old, new], [new, old]] {
             let mut slots = BTreeMap::new();
-            let at = |sid: &str| if sid == SID { 9_000 } else { 5_000 };
-            for sid in [first, second] {
-                slots.insert(
-                    sid.to_string(),
-                    SlotState {
-                        bounds: None,
-                        title: "ExpertizeMe-2".to_string(),
-                        cwd: String::new(),
-                        last_seen_ms: at(sid),
-                        focused_at_ms: 0,
-                    },
-                );
+            for (sid, last_seen_ms) in pair {
+                let slot = SlotState { title: "ExpertizeMe-2".to_string(), last_seen_ms, ..Default::default() };
+                slots.insert(sid.to_string(), slot);
             }
             let mut t = Tracker::new(1);
             t.load_slots(slots);
@@ -750,12 +743,8 @@ mod tests {
     fn a_slot_fallback_never_overrides_the_index() {
         // Откат — только когда индекс молчит. Знает индекс — решает он: слот
         // помнит прошлое, а дамп — то, что работает сейчас.
-        const OLD: &str = "bbbbbbbb-1111-2222-3333-444444444444";
         let mut slots = BTreeMap::new();
-        slots.insert(
-            OLD.to_string(),
-            SlotState { bounds: None, title: "ccfzf".to_string(), cwd: String::new(), last_seen_ms: 9_000, focused_at_ms: 0 },
-        );
+        slots.insert(OLD.to_string(), SlotState { title: "ccfzf".to_string(), last_seen_ms: 9_000, ..Default::default() });
         let mut t = Tracker::new(1);
         t.load_slots(slots);
         t.tick(&[seen(1, "ccfzf")], &index(&[("ccfzf", SID)]), 10_000);
