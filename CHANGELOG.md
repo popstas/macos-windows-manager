@@ -4,6 +4,26 @@ Everything notable that changed between versions. Generated from commits
 with `git-cliff -o CHANGELOG.md` — do not edit by hand.
 
 
+## v0.10.0 — 2026-12-09
+
+### Features
+
+- mqtt: Mqtts:// в mqtt.host — подключение к брокеру по TLS
+
+### Bug Fixes
+
+- tracker: Окно с новым номером возвращается к сессии по слоту, когда индекс её потерял
+
+### Refactor
+
+- tracker: Одна точка привязки окна — индекс, затем откат на слот
+
+### Documentation
+
+- todo: Находка /simplify 05.12 (IPv6 в mqtt.host), чистка выполненного
+- tracker: Комментарий к общей точке привязки уточнён для пути через слот
+- lessons: Привязка по номеру окна не переживает сна экрана — откат на слоты
+
 ## v0.8.0 — 2026-11-22
 
 ### Features
