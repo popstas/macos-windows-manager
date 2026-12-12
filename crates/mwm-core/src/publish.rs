@@ -204,15 +204,22 @@ pub fn signal_print(bound: &BTreeMap<String, Bound>, can_focus: bool) -> String 
 }
 
 /// Писать ли файл на этом такте.
+///
+/// Вернувшийся за комп не ждёт сердцебиения: отметка ввода обогнала
+/// опубликованную последней удачной записью на период сердцебиения - пишем
+/// сразу. Нет отметки у любой из двух - правило молчит, решает сердцебиение.
 pub fn should_write(
     fingerprint: &str,
     last: Option<&str>,
     last_write_ms: u64,
     now_ms: u64,
+    input: Option<u64>,
+    published_input: Option<u64>,
 ) -> bool {
     match last {
         None => true,
         Some(prev) if prev != fingerprint => true,
+        _ if matches!((input, published_input), (Some(i), Some(p)) if i.saturating_sub(p) >= HEARTBEAT_MS / 1000) => true,
         _ => now_ms.saturating_sub(last_write_ms) >= HEARTBEAT_MS,
     }
 }
@@ -426,14 +433,14 @@ mod tests {
         // Читатель судит о живости по `generated` и только по нему. Без
         // сердцебиения отметка залипала бы у здорового трекера, и читатель
         // погасил бы пометки об окнах, которые открыты.
-        assert!(!should_write("abc", Some("abc"), 1_000, 1_000 + HEARTBEAT_MS - 1));
-        assert!(should_write("abc", Some("abc"), 1_000, 1_000 + HEARTBEAT_MS));
+        assert!(!should_write("abc", Some("abc"), 1_000, 1_000 + HEARTBEAT_MS - 1, None, None));
+        assert!(should_write("abc", Some("abc"), 1_000, 1_000 + HEARTBEAT_MS, None, None));
     }
 
     #[test]
     fn change_writes_at_once() {
-        assert!(should_write("abc", Some("xyz"), 1_000, 1_001));
-        assert!(should_write("abc", None, 0, 1), "первая запись обязана состояться");
+        assert!(should_write("abc", Some("xyz"), 1_000, 1_001, None, None));
+        assert!(should_write("abc", None, 0, 1, None, None), "первая запись обязана состояться");
     }
 
     #[test]
@@ -514,5 +521,21 @@ mod tests {
         let a = fingerprint(&b, true);
         let _ = build_file(&b, "mac-host", 7, 60_000, true, "", &[], Some(1_797_113_999));
         assert_eq!(a, fingerprint(&b, true));
+    }
+
+    #[test]
+    fn a_return_after_a_pause_is_written_at_once() {
+        // Отметка ввода обогнала опубликованную на период сердцебиения: ждать
+        // сердцебиения незачем, читатель считал бы человека отошедшим.
+        let gap = HEARTBEAT_MS / 1000;
+        assert!(should_write("abc", Some("abc"), 1_000, 1_001, Some(5_000 + gap), Some(5_000)));
+        assert!(!should_write("abc", Some("abc"), 1_000, 1_001, Some(5_000 + gap - 1), Some(5_000)));
+    }
+
+    #[test]
+    fn without_a_mark_on_either_side_the_heartbeat_decides() {
+        assert!(!should_write("abc", Some("abc"), 1_000, 1_001, None, Some(5_000)));
+        assert!(!should_write("abc", Some("abc"), 1_000, 1_001, Some(9_000), None));
+        assert!(!should_write("abc", Some("abc"), 1_000, 1_001, None, None));
     }
 }

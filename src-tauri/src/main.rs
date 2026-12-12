@@ -280,6 +280,9 @@ fn run_tracker(
     // картина, а не прошедший срок.
     let mut last_diag: Option<String> = None;
     let mut last_write_ms = 0u64;
+    // Отметка ввода в последней УДАЧНОЙ посылке: после отказа остаётся прежней,
+    // и следующий такт пишет снова (см. `should_write`).
+    let mut last_published_input: Option<u64> = None;
     // Каталог файлов трекеров у себя. Считается один раз: дом за жизнь
     // процесса не переезжает, а `remoteDir` из конфига сюда не годится — это
     // путь на **чужой** машине, и разворачивать его тильду здесь некому.
@@ -594,7 +597,8 @@ fn run_tracker(
             }
         }
 
-        if should_write(&print, last_print.as_deref(), last_write_ms, now) {
+        let input_at = last_input_at(now, user_idle::since_input());
+        if should_write(&print, last_print.as_deref(), last_write_ms, now, input_at, last_published_input) {
             // Снимки едут в build_file, но в fingerprint не входят: тот их не
             // видит, и should_write не отличит «появился снимок» от «ничего не
             // изменилось». Решение — оставить как есть: HEARTBEAT_MS (полминуты)
@@ -612,7 +616,7 @@ fn run_tracker(
                 // публикуются: иначе пикер показывал бы в `^S` раскладки,
                 // которые эта машина больше не ведёт.
                 if features.snapshots { &snaps } else { &[] },
-                last_input_at(now, user_idle::since_input()),
+                input_at,
             );
             // Второй адрес — свой же каталог: там файл читает агрегатор этой
             // машины, и только оттуда окно доедет до сессии, которая работает
@@ -637,6 +641,7 @@ fn run_tracker(
                 Ok(()) => {
                     last_print = Some(print);
                     last_write_ms = now;
+                    last_published_input = input_at;
                     let base = mwm_core::status::tracked_line(bound.len(), minimized_tracked);
                     *status.0.lock().unwrap() = mwm_core::status::status_line(&base, &notes);
                 }
@@ -1597,6 +1602,17 @@ mod tests {
         let fill = src.find("window_item_label").expect("подписи собираются в такте");
         let publish = src.find("if should_write(").expect("публикация на месте");
         assert!(fill < publish, "список собирается до ветки публикации, а не внутри неё");
+    }
+
+    #[test]
+    fn the_published_input_mark_moves_only_on_a_delivered_send() {
+        // После отказа отметка прежняя - иначе вернувшийся за комп ждал бы
+        // сердцебиения, а не следующего такта.
+        let src = tracker_source();
+        let ok = src.find("Ok(()) => {\n                    last_print").expect("ветка удачи");
+        let mark = src.find("last_published_input = input_at;").expect("отметка ставится");
+        let err = src[ok..].find("Err(e) =>").expect("ветка отказа") + ok;
+        assert!(ok < mark && mark < err, "отметка ставится только в ветке удачи");
     }
 
     #[test]
