@@ -9,10 +9,11 @@ mod config_file;
 mod deliver;
 mod dump;
 mod mqtt;
+mod user_idle;
 
 use mwm_core::config::{config_path, parse_config, Config};
 use mwm_core::mwm_log;
-use mwm_core::publish::{build_file, fingerprint, should_write};
+use mwm_core::publish::{build_file, fingerprint, last_input_at, should_write};
 use mwm_core::tracker::Tracker;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -611,6 +612,7 @@ fn run_tracker(
                 // публикуются: иначе пикер показывал бы в `^S` раскладки,
                 // которые эта машина больше не ведёт.
                 if features.snapshots { &snaps } else { &[] },
+                last_input_at(now, user_idle::since_input()),
             );
             // Второй адрес — свой же каталог: там файл читает агрегатор этой
             // машины, и только оттуда окно доедет до сессии, которая работает

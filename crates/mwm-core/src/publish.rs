@@ -41,6 +41,12 @@ pub const HEARTBEAT_MS: u64 = 30_000;
 ///
 /// Время наружу уезжает в секундах: читатель сравнивает `generated` со своим
 /// «сейчас», а оно у него в секундах.
+///
+/// `last_input_at` - когда человек в последний раз трогал ввод этой машины,
+/// секунды Unix по её часам, как `generated`. Нет данных - ключа нет вовсе:
+/// читатель отличает «не знаю» от «давно не трогал». В отпечаток не входит
+/// намеренно: меняется каждую секунду и едет сердцебиением.
+#[allow(clippy::too_many_arguments)] // восьмой аргумент - отметка ввода; структура ради него не нужна
 pub fn build_file(
     bound: &BTreeMap<String, Bound>,
     host: &str,
@@ -49,6 +55,7 @@ pub fn build_file(
     can_focus: bool,
     mqtt_base: &str,
     snapshots: &[crate::snapshots::Snapshot],
+    last_input_at: Option<u64>,
 ) -> serde_json::Value {
     let mut windows = serde_json::Map::new();
     for (sid, b) in bound {
@@ -98,7 +105,7 @@ pub fn build_file(
             })
         })
         .collect();
-    json!({
+    let mut file = json!({
         "generated": now_ms / 1000,
         "host": host,
         "pid": pid,
@@ -115,7 +122,20 @@ pub fn build_file(
         "windows": windows,
         "snapshots": snaps,
         "projects": [],
-    })
+    });
+    if let Some(at) = last_input_at {
+        file["lastInputAt"] = json!(at);
+    }
+    file
+}
+
+/// Секунда последнего ввода по простою и «сейчас» (мс).
+///
+/// Вычитание с насыщением; `None`, когда простоя не знаем или результат 0 -
+/// ключа в файле тогда нет, как и у Windows-трекера.
+pub fn last_input_at(now_ms: u64, since: Option<std::time::Duration>) -> Option<u64> {
+    let at = now_ms.saturating_sub(since?.as_millis() as u64) / 1000;
+    (at > 0).then_some(at)
 }
 
 /// Отпечаток расклада — без времени.
@@ -245,7 +265,7 @@ mod tests {
         // Своей дороги у снимков нет и не заводится: читатель уже разбирает это
         // поле у Windows-трекера, а второй транспорт означал бы вторую точку
         // отказа ради тех же байтов.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot());
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot(), None);
         let snaps = v["snapshots"].as_array().unwrap();
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0]["id"], "2026-08-14T02-15-30");
@@ -259,7 +279,7 @@ mod tests {
         // Координаты читателю не нужны — восстанавливает их та же машина, что
         // и сняла. Но в файле они есть: он же и есть хранилище снимков, а
         // второго у трекера нет.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot());
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot(), None);
         let b = &v["snapshots"][0]["sessions"][0]["bounds"];
         assert_eq!(b["x"], 10);
         assert_eq!(b["width"], 800);
@@ -269,7 +289,7 @@ mod tests {
     fn no_snapshots_is_an_empty_list_not_a_missing_key() {
         // Отсутствие ключа читатель разберёт как «трекер прежней версии» и
         // промолчит.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[]);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
         assert!(v["snapshots"].as_array().unwrap().is_empty());
     }
 
@@ -279,7 +299,7 @@ mod tests {
         // есть у обоих, и пометка ▣ у них одна и та же. Имя отображаемое, а
         // не идентификатор пакета — показывать `net.kovidgoyal.kitty` в
         // списке нечем.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[]);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
         assert_eq!(v["windows"][SID]["app"], "kitty");
     }
 
@@ -299,7 +319,7 @@ mod tests {
         // читатель уже умеет его разбирать, и переучивать его не пришлось.
         // Время в файле — в секундах: читатель сравнивает `generated` со своим
         // «сейчас», а оно у него в секундах.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[]);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[], None);
         assert_eq!(v["host"], "mac-host");
         assert_eq!(v["pid"], 7);
         assert_eq!(v["generated"], 60);
@@ -322,7 +342,7 @@ mod tests {
         // конфиге трекера, а публикует читатель. Поэтому адрес называет тот,
         // кто его знает.
         let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true,
-                           "home/room/mac/windows", &[]);
+                           "home/room/mac/windows", &[], None);
         assert_eq!(v["mqttBase"], "home/room/mac/windows");
         assert_eq!(v["focus"], true);
     }
@@ -332,7 +352,7 @@ mod tests {
         // Терминалы на маке открывает сам пикер, и это работает. Объявив
         // обратное, трекер увёл бы к себе просьбу `claude-session-open`,
         // которую здесь никто не разбирает, — и Enter замолчал бы.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[]);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
         assert_eq!(v["openSession"], false);
     }
 
@@ -340,7 +360,7 @@ mod tests {
     fn an_unset_broker_leaves_the_address_empty() {
         // Пустая строка читается агрегатором как «спроси свой конфиг» — так
         // себя вёл читатель до появления поля.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[]);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[], None);
         assert_eq!(v["mqttBase"], "");
         assert_eq!(v["focus"], false);
     }
@@ -368,10 +388,10 @@ mod tests {
     fn a_window_says_whether_it_is_minimized() {
         // Пикер по этому полю гасит строку и не зовёт её в раскладку, а сам
         // знать этого не может: окна видит только трекер.
-        let open = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[]);
+        let open = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
         assert_eq!(open["windows"][SID]["minimized"], false);
         let hidden =
-            build_file(&bound_minimized("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[]);
+            build_file(&bound_minimized("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
         assert_eq!(hidden["windows"][SID]["minimized"], true);
     }
 
@@ -454,5 +474,45 @@ mod tests {
         // перестал быть возможен, а снимок пикера об этом не знает.
         let a = bound("имя", 1_000);
         assert_ne!(signal_print(&a, true), signal_print(&a, false));
+    }
+
+    #[test]
+    fn last_input_at_travels_in_seconds_when_known() {
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], Some(1_797_113_000));
+        assert_eq!(v["lastInputAt"], 1_797_113_000_u64);
+    }
+
+    #[test]
+    fn no_last_input_means_no_key() {
+        // «Не знаю» читатель отличает от «давно не трогал» только по отсутствию
+        // ключа, поэтому ни нуля, ни null здесь быть не должно.
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        assert!(v.get("lastInputAt").is_none());
+    }
+
+    #[test]
+    fn last_input_at_is_now_minus_idle_in_seconds() {
+        use std::time::Duration;
+        assert_eq!(last_input_at(1_797_113_000_000, Some(Duration::from_millis(10_500))), Some(1_797_112_989));
+        assert_eq!(last_input_at(1_797_113_000_000, Some(Duration::ZERO)), Some(1_797_113_000));
+    }
+
+    #[test]
+    fn last_input_at_is_unknown_without_an_answer_or_a_sane_result() {
+        use std::time::Duration;
+        assert_eq!(last_input_at(1_797_113_000_000, None), None);
+        // Простой больше возраста эпохи: вычитание насыщается, а отметка 0
+        // ключом не становится - ровно как на Windows-стороне.
+        assert_eq!(last_input_at(5_000, Some(Duration::from_secs(3600))), None);
+    }
+
+    #[test]
+    fn last_input_does_not_touch_the_fingerprint() {
+        // Отпечаток считается по раскладу и от отметки ввода не зависит по
+        // построению: она меняется каждую секунду и ехать должна сердцебиением.
+        let b = bound("ccfzf", 60_000);
+        let a = fingerprint(&b, true);
+        let _ = build_file(&b, "mac-host", 7, 60_000, true, "", &[], Some(1_797_113_999));
+        assert_eq!(a, fingerprint(&b, true));
     }
 }
