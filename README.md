@@ -18,7 +18,7 @@ The app has no windows of its own — only a status-bar icon.
 - **Remembers window places** — a reopened window asks for the spot it had.
 - **Layout snapshots** — the same list `^S` shows in the picker.
 - **Raises windows on request** — Enter in the picker brings the right window
-  forward, over MQTT.
+  forward, over HTTP.
 - **Handles minimized windows** — published to the reader, optionally dropped
   from layouts.
 - **Settings window** — every config key editable in a form, plus a Log tab
@@ -30,7 +30,8 @@ The app has no windows of its own — only a status-bar icon.
 
 - macOS with the **Accessibility** permission granted (see [Permissions](#permissions))
 - Rust toolchain (`rustup`) for building
-- Optional: an MQTT broker, for layout requests and window raising
+- For layout requests and window raising: the picker must reach this Mac on
+  TCP port 9722 (`httpPort`)
 
 ## Install
 
@@ -84,11 +85,6 @@ The `Grant Accessibility…` tray item appears only while the permission is
 missing, and disappears on its own once it is granted; the tracker asks the
 system every tick, no restart needed.
 
-On macOS 26, an MQTT broker on the LAN needs a second permission: **Local
-Network**. Without it `focus` stays false on a perfectly healthy broker — a
-failure mode worth reading about before debugging it:
-[docs/lessons-learned.md](docs/lessons-learned.md#focus-stays-false-on-a-live-broker).
-
 ## Tray menu
 
 ```
@@ -120,19 +116,19 @@ afterwards so the layout is actually visible.
 
 **There is no global hotkey here** — it belongs to
 [ccfzf-picker](https://github.com/popstas/ccfzf-picker), which is the side that
-knows the window order the human sees. The request arrives here over MQTT as a
-`claude-place` message with `{"mode": "tile"|"cascade", "ids": [...]}`.
+knows the window order the human sees. The request arrives here as
+`POST /claude-wt/place` with `{"mode": "tile"|"cascade", "ids": [...]}`.
 
 → Grid maths, minimized-window handling, and the request format:
 [docs/layouts.md](docs/layouts.md).
 
 ## Settings
 
-`Settings` in the tray menu opens a config editor with four tabs — **Features**,
-**Connection**, **Windows**, **MQTT** — plus a **Log** tab with the last thousand
+`Settings` in the tray menu opens a config editor with three tabs — **Features**,
+**Connection**, **Windows** — plus a **Log** tab with the last thousand
 lines the tracker wrote to stderr, timestamped.
 
-Everything except the broker fields takes effect on the next tick; editing
+Everything except the HTTP port takes effect on the next tick; editing
 `config.yaml` by hand is picked up the same way. Saving rewrites the file and
 does not preserve comments, keeping the previous version as `config.yaml.bak`.
 
@@ -144,27 +140,25 @@ rules: [docs/settings.md](docs/settings.md).
 The config lives at `~/.config/macos-windows-manager/config.yaml`. Every key is
 documented in [`config.example.yml`](config.example.yml).
 
-The one that bites: `mqtt.base` is this machine's **full** topic prefix,
-including the `/windows` suffix — unlike `mqtt.base` in the picker's config,
-which is the bare machine prefix. Copying one into the other subscribes the Mac
-to someone else's topics.
-
-For a broker behind TLS, put the scheme in `mqtt.host`:
-`mqtts://broker.example`. A bare name connects in plain text.
+Picker requests arrive over HTTP on `httpPort` (9722), with the same paths and
+bodies as [windows11-manager](https://github.com/popstas/windows11-manager).
+`httpHost` is the name other machines reach this Mac at, if its hostname is not
+that. There is no token: see
+[docs/deploy.md](docs/deploy.md#http-requests).
 
 State files (`state.json`, `snapshots.json`) live under
 `~/.local/state/macos-windows-manager/` and are configurable through the
 `state:` block.
 
-→ MQTT setup, state files, and how to verify a deploy arrived:
+→ HTTP requests, state files, and how to verify a deploy arrived:
 [docs/deploy.md](docs/deploy.md).
 
 ## Documentation
 
 - [docs/tray.md](docs/tray.md) — the tray menu, item by item
-- [docs/layouts.md](docs/layouts.md) — tile, cascade, minimized windows, MQTT requests
+- [docs/layouts.md](docs/layouts.md) — tile, cascade, minimized windows, layout requests
 - [docs/settings.md](docs/settings.md) — the settings window and config writing
-- [docs/deploy.md](docs/deploy.md) — build, deploy, permissions, MQTT, state files
+- [docs/deploy.md](docs/deploy.md) — build, deploy, permissions, HTTP, state files
 - [docs/launchagent.md](docs/launchagent.md) — the LaunchAgent and its logs
 - [docs/lessons-learned.md](docs/lessons-learned.md) — failures already paid for, and what they cost
 - [docs/changelog.md](docs/changelog.md) — how the changelog is generated

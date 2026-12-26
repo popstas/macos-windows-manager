@@ -44,7 +44,7 @@
   .field { margin-bottom: 10px; }
   .field label { display: block; margin-bottom: 3px; }
   .field.check label { display: inline; }
-  input[type=text], input[type=password], textarea {
+  input[type=text], textarea {
     width: 100%; box-sizing: border-box;
     padding: 4px 6px; border: 1px solid #3a3a3c; border-radius: 4px;
     background: #2c2c2e; color: #e6e6e6;
@@ -95,7 +95,7 @@
         'Record which sessions were open and where, so the picker can bring a whole '
         + 'layout back (the ^S list). Switched off, no new snapshots are written and '
         + 'the ones already recorded stop being published.'],
-      ['features.requests', 'check', 'Serve raise and unread requests over MQTT',
+      ['features.requests', 'check', 'Serve raise, unread and layout requests',
         'Let the picker ask this machine to raise a window or mark a session unread. '
         + 'Switched off, the tracker also stops announcing that it can — the picker '
         + 'offers no Enter instead of offering one that does nothing.'],
@@ -117,6 +117,8 @@
       ['sshHost', 'text', 'Machine where sessions and the aggregator live'],
       ['remoteDir', 'text', 'Directory of tracker files on that machine'],
       ['windowHost', 'text', 'Name of this machine, as the picker knows it'],
+      ['httpPort', 'number', 'HTTP port for picker requests (takes effect after restart)'],
+      ['httpHost', 'text', 'Address other machines reach this one at (empty: its name)'],
     ]},
     { id: 'windows', title: 'Windows',
       note: 'Only windows of these applications are tracked; everything else is left alone.',
@@ -125,13 +127,6 @@
         ['tickMs', 'number', 'Poll interval, milliseconds'],
         ['dumpCacheMs', 'number', 'Session index cache age, milliseconds'],
       ]},
-    { id: 'mqtt', title: 'MQTT', note: 'Takes effect after restart.', fields: [
-      ['mqtt.host', 'text', 'Broker address'],
-      ['mqtt.port', 'number', 'Broker port'],
-      ['mqtt.user', 'text', 'User'],
-      ['mqtt.password', 'password', 'Leave empty to keep the stored one'],
-      ['mqtt.base', 'text', 'Topic prefix of this machine'],
-    ]},
     // Единственная вкладка без полей: она ничего не правит в config.yaml, а
     // показывает буфер лога. `collect()` проходит её вхолостую — список полей
     // пуст, — и трогать его ради неё не пришлось.
@@ -159,7 +154,6 @@
   // подставленное в поле, человек сохранил бы обратно как свой выбор, и файл
   // обрастал бы значениями, которых никто не выбирал.
   function shown(path, kind) {
-    if (kind === 'password') return '';
     const value = at(file, path);
     if (value == null) return '';
     return kind === 'lines' ? value.join('\n') : String(value);
@@ -170,7 +164,7 @@
   // молчит о том, что работает вместо него, — а с этого вопроса начинается
   // разбирательство с притихшим трекером.
   function inEffect(path, kind) {
-    if (kind === 'check' || kind === 'password') return '';
+    if (kind === 'check') return '';
     if (shown(path, kind)) return '';
     const value = at(effective, path);
     if (value == null || (Array.isArray(value) && !value.length)) return '';
@@ -243,8 +237,7 @@
         const hint = inEffect(path, kind);
         const control = kind === 'lines'
           ? `<textarea id="${id}">${escape(shown(path, kind))}</textarea>`
-          : `<input type="${kind === 'password' ? 'password' : 'text'}"
-               id="${id}" value="${escape(shown(path, kind))}">`;
+          : `<input type="text" id="${id}" value="${escape(shown(path, kind))}">`;
         return `<div class="field">
           <label for="${id}"${title}>${escape(label)}</label>
           ${control}
@@ -289,13 +282,6 @@
           continue;
         }
         const raw = input.value.trim();
-        // Пустой пароль не едет в патч вовсе — иначе `Save`, нажатый ради
-        // соседнего поля, стирал бы сохранённый пароль каждому, кто открыл
-        // форму.
-        if (kind === 'password') {
-          if (raw) put(patch, path, raw);
-          continue;
-        }
         const was = at(file, path);
         if (!raw) {
           // Стереть ключ формой нечем: слияние идёт по ключам, а `null`
@@ -310,9 +296,9 @@
         if (kind === 'number') {
           if (!/^\d+$/.test(raw)) return { error: `${path}: whole number expected` };
           // Порт проверяется по границе, за которой parse_config молча берёт
-          // 1883: записанное в файл, но не подхваченное значение хуже отказа —
-          // человек видит в форме одно, а брокер получает другое.
-          if (path === 'mqtt.port' && (Number(raw) < 1 || Number(raw) > 65535)) {
+          // 9722: записанное в файл, но не подхваченное значение хуже отказа —
+          // человек видит в форме одно, а слушается другое.
+          if (path === 'httpPort' && (Number(raw) < 1 || Number(raw) > 65535)) {
             return { error: `${path}: 1 to 65535` };
           }
           if (Number(raw) !== was) put(patch, path, Number(raw));

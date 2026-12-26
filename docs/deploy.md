@@ -46,57 +46,34 @@ Only one is required — Accessibility. Without it windows are not enumerated an
 the file is not written at all: an empty file would mean "no windows" and would
 clear the marks other machines' trackers had set.
 
-On macOS 26 an MQTT broker on the LAN needs a second one: **Local Network**
-(System Settings → Privacy & Security → Local Network). Without it the socket
-never connects and `focus` stays false on a healthy broker — see
-[lessons-learned.md](lessons-learned.md#focus-stays-false-on-a-live-broker).
+## HTTP requests
 
-## MQTT configuration
+The picker asks the tracker over HTTP on `httpPort` (9722), with the paths and
+bodies of windows11-manager:
 
-The tracker's config lives at `~/.config/macos-windows-manager/config.yaml`.
-Its `mqtt:` block takes `host`, `port`, `ca`, `user`, `password`, `base`. Without the
-block the tracker still lists windows and writes the file, but does not
-subscribe and does not advertise that it can raise a window.
-
-```yaml
-mqtt:
-  host: mqtts://broker.example
-  user: picker
-  password: secret
-  base: home/room/mac/windows
-```
-
-`host` takes three forms, the same ones the picker understands:
-
-| `host` | Connection | Default port |
+| Path (`POST`) | Body | Effect |
 |---|---|---|
-| `broker.example` | plain text | 1883 |
-| `mqtt://broker.example[:port]` | plain text | 1883 |
-| `mqtts://broker.example[:port]` | TLS | 8883 |
+| `/claude-wt/focus` | `{"id": "<session>"}` | raise the window |
+| `/claude-wt/session-unread` | `{"id": "<session>"}` | mark unread |
+| `/claude-wt/place` | `{"mode": "tile"\|"cascade", "ids": [...]}` | lay windows out |
+| `/claude-wt/session-seen`, `cache-warn`, `taskbar-hide` | any | accepted, ignored |
 
-A port in `host` wins over the `port` field, and the field wins over the
-default. `port: 8883` next to a bare name does not turn TLS on — only the scheme
-does. An address in any other form (another scheme, a login or a path in it, a
-bad port) switches the broker off, with no line in the log.
+An accepted request answers `200 {"ok":true}`; a refusal answers with its code
+and `{"error": "<reason>"}`: 403 for a request with an `Origin` header, 404 and
+405 for another path or method, 400 for a bad body, 413 over 64 KB.
 
-Over TLS the tracker trusts the Mozilla roots built into the app, not the system
-keychain. For a broker with a private CA, set `ca` to the absolute path of its
-PEM file (`~` is not expanded): then only that file is trusted. If it cannot be
-read, the tracker logs `mqtt transport failed`, does not connect, and tries again
-in five seconds — it never falls back to the built-in roots.
+While the server listens, the window file carries `http: {port, host?}`, with
+`host` taken from `httpHost`; without it the picker uses the machine name. With
+the port busy the tracker keeps publishing windows with `focus: false` and no
+`http`, logs the reason once, and retries every five seconds.
 
-`base` is this machine's topic prefix (the subscription is `<base>/#`), and it
-**must differ between machines**: an identical `base` on the Mac and the Windows
-box would collide their subscriptions, and a request addressed to one would be
-executed by the other.
+**There is no token.** Anyone who can reach the port can raise and rearrange
+windows; nothing can be read. A page open in a browser cannot, because of the
+`Origin` check. If the macOS application firewall is on, it has to allow
+incoming connections to the binary.
 
-**The value does not match `mqtt.base` in the picker's config, and copying one
-into the other is wrong.** In the picker, `base` is the bare machine prefix
-(e.g. `home/room/mac`), to which the picker itself appends `/windows` when
-talking to the tracker. Here, `base` is the full address including that suffix
-and is used as-is. Copied over unchanged, it would subscribe the Mac to someone
-else's prefix — the Mac would start hearing requests meant for the Windows
-machine.
+An `mqtt:` block left over from an earlier version is not an error: it is not
+read, and saving from the settings window leaves it as it was.
 
 ## State files
 

@@ -20,24 +20,14 @@ pub const HEARTBEAT_MS: u64 = 30_000;
 /// `projects` пусто — живёт на Windows-стороне. `focus` говорит, умеет ли этот
 /// трекер поднимать окно; на этом этапе он не умеет, и без такого признания
 /// пикер предложил бы человеку молчащий Enter. `openSession` всегда `false` —
-/// терминалы на маке открывает сам пикер. `mqttBase` называет адрес, на
-/// который просить: топик живёт в конфиге трекера, а публикует читатель.
+/// терминалы на маке открывает сам пикер. `http` называет порт и имя, по
+/// которым просить: порт живёт в конфиге трекера, а спрашивает читатель.
 /// `snapshots` едет этим же файлом, вторая дорога означала бы вторую точку
 /// отказа ради тех же байтов.
 ///
-/// `focus` и `mqttBase` объявляются по-разному, и это не случайный разнобой.
-/// `can_focus` зовущий берёт из `link.is_live()` — обещание «подниму окно»
-/// имеет смысл ровно пока соединение с брокером живо, и лживое `true` на
-/// мёртвой связи выглядело бы для пикера сработавшим Enter, который ничего
-/// не сделал. `mqtt_base`, наоборот, берётся из конфига всегда, живо
-/// соединение или нет: это не обещание действия, а справочная запись «куда
-/// писать, если когда-нибудь будет кому», и знание адреса не зависит от
-/// того, поднята ли подписка в эту секунду. Единственный потребитель
-/// адреса, не проверяющий `canFocus` на своей стороне, — «Mark unread» в
-/// пикере, и это осознанно: отметка приезжает в список на любой машине.
-/// Значит у трекера с настроенным, но недоступным брокером просьба «Mark
-/// unread» уйдёт на объявленный адрес и потеряется так же, как терялась бы
-/// на своей базе, — вреда почти нет, только не-починка.
+/// `http` — `{port, host?}`, пока сервер слушает (`http::Link::is_live`), и
+/// ключа нет, когда не слушает: адрес, по которому никто не ответит, читателю
+/// хуже отсутствующего. `focus` при этом ещё и слушается тумблера `requests`.
 ///
 /// Время наружу уезжает в секундах: читатель сравнивает `generated` со своим
 /// «сейчас», а оно у него в секундах.
@@ -53,7 +43,7 @@ pub fn build_file(
     pid: u32,
     now_ms: u64,
     can_focus: bool,
-    mqtt_base: &str,
+    http: Option<(u16, &str)>,
     snapshots: &[crate::snapshots::Snapshot],
     last_input_at: Option<u64>,
 ) -> serde_json::Value {
@@ -115,14 +105,16 @@ pub fn build_file(
         // открывает верно. Объяви трекер обратное — пикер на маке увёл бы к
         // нему `claude-session-open`, а разбирать её здесь некому.
         "openSession": false,
-        // Куда просить. Пустая строка значит «спроси свой конфиг»: так вёл себя
-        // читатель до появления поля, и так он обязан вести себя с трекером
-        // прежней версии.
-        "mqttBase": mqtt_base,
         "windows": windows,
         "snapshots": snaps,
         "projects": [],
     });
+    if let Some((port, host)) = http {
+        file["http"] = json!({ "port": port });
+        if !host.is_empty() {
+            file["http"]["host"] = json!(host);
+        }
+    }
     if let Some(at) = last_input_at {
         file["lastInputAt"] = json!(at);
     }
@@ -159,7 +151,7 @@ pub fn last_input_at(now_ms: u64, since: Option<std::time::Duration>) -> Option<
 /// значение не должно путаться с содержимым чьего-то заголовка. Без него
 /// смена `focus` при неизменном раскладе окон не меняла бы отпечаток, и
 /// `should_write` отложила бы запись файла до `HEARTBEAT_MS` — на живой
-/// проверке «выключи брокер — Enter снова открывает терминал» это выглядит
+/// проверке «выключи сервер — Enter снова открывает терминал» это выглядит
 /// как задержка до получаса и легко принимается за неработающую функцию.
 pub fn fingerprint(bound: &BTreeMap<String, Bound>, can_focus: bool) -> String {
     let mut out = String::new();
@@ -272,7 +264,7 @@ mod tests {
         // Своей дороги у снимков нет и не заводится: читатель уже разбирает это
         // поле у Windows-трекера, а второй транспорт означал бы вторую точку
         // отказа ради тех же байтов.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot(), None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &one_snapshot(), None);
         let snaps = v["snapshots"].as_array().unwrap();
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0]["id"], "2026-08-14T02-15-30");
@@ -286,7 +278,7 @@ mod tests {
         // Координаты читателю не нужны — восстанавливает их та же машина, что
         // и сняла. Но в файле они есть: он же и есть хранилище снимков, а
         // второго у трекера нет.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &one_snapshot(), None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &one_snapshot(), None);
         let b = &v["snapshots"][0]["sessions"][0]["bounds"];
         assert_eq!(b["x"], 10);
         assert_eq!(b["width"], 800);
@@ -296,7 +288,7 @@ mod tests {
     fn no_snapshots_is_an_empty_list_not_a_missing_key() {
         // Отсутствие ключа читатель разберёт как «трекер прежней версии» и
         // промолчит.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert!(v["snapshots"].as_array().unwrap().is_empty());
     }
 
@@ -306,7 +298,7 @@ mod tests {
         // есть у обоих, и пометка ▣ у них одна и та же. Имя отображаемое, а
         // не идентификатор пакета — показывать `net.kovidgoyal.kitty` в
         // списке нечем.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert_eq!(v["windows"][SID]["app"], "kitty");
     }
 
@@ -326,7 +318,7 @@ mod tests {
         // читатель уже умеет его разбирать, и переучивать его не пришлось.
         // Время в файле — в секундах: читатель сравнивает `generated` со своим
         // «сейчас», а оно у него в секундах.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[], None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, None, &[], None);
         assert_eq!(v["host"], "mac-host");
         assert_eq!(v["pid"], 7);
         assert_eq!(v["generated"], 60);
@@ -345,13 +337,19 @@ mod tests {
 
     #[test]
     fn file_names_the_address_of_this_machine() {
-        // Читателю неоткуда узнать, куда просить о подъёме: топик живёт в
-        // конфиге трекера, а публикует читатель. Поэтому адрес называет тот,
-        // кто его знает.
+        // Читателю неоткуда узнать, куда просить о подъёме: порт живёт в
+        // конфиге трекера. Поэтому адрес называет тот, кто его знает.
         let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true,
-                           "home/room/mac/windows", &[], None);
-        assert_eq!(v["mqttBase"], "home/room/mac/windows");
-        assert_eq!(v["focus"], true);
+                           Some((9722, "mac.example")), &[], None);
+        assert_eq!(v["http"], serde_json::json!({"port": 9722, "host": "mac.example"}));
+        assert!(v.get("mqttBase").is_none());
+    }
+
+    #[test]
+    fn an_empty_http_host_is_left_out() {
+        // Без `host` читатель берёт имя машины.
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, Some((9800, "")), &[], None);
+        assert_eq!(v["http"], serde_json::json!({"port": 9800}));
     }
 
     #[test]
@@ -359,16 +357,14 @@ mod tests {
         // Терминалы на маке открывает сам пикер, и это работает. Объявив
         // обратное, трекер увёл бы к себе просьбу `claude-session-open`,
         // которую здесь никто не разбирает, — и Enter замолчал бы.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert_eq!(v["openSession"], false);
     }
 
     #[test]
-    fn an_unset_broker_leaves_the_address_empty() {
-        // Пустая строка читается агрегатором как «спроси свой конфиг» — так
-        // себя вёл читатель до появления поля.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, "", &[], None);
-        assert_eq!(v["mqttBase"], "");
+    fn a_server_that_does_not_listen_leaves_no_address() {
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, false, None, &[], None);
+        assert!(v.get("http").is_none());
         assert_eq!(v["focus"], false);
     }
 
@@ -395,10 +391,10 @@ mod tests {
     fn a_window_says_whether_it_is_minimized() {
         // Пикер по этому полю гасит строку и не зовёт её в раскладку, а сам
         // знать этого не может: окна видит только трекер.
-        let open = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        let open = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert_eq!(open["windows"][SID]["minimized"], false);
         let hidden =
-            build_file(&bound_minimized("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+            build_file(&bound_minimized("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert_eq!(hidden["windows"][SID]["minimized"], true);
     }
 
@@ -418,9 +414,9 @@ mod tests {
     fn fingerprint_notices_a_focus_flip() {
         // Раскладка окон та же самая, меняется только умение поднимать окно —
         // ровно то, что происходит при потере и восстановлении связи с
-        // брокером. Не различи отпечаток эти два случая, `should_write`
+        // сервером. Не различи отпечаток эти два случая, `should_write`
         // отложила бы запись файла до `HEARTBEAT_MS` (тридцать секунд), и на
-        // живой проверке «выключи брокер — Enter снова открывает терминал»
+        // живой проверке «выключи сервер — Enter снова открывает терминал»
         // это выглядело бы неработающей функцией, а не просто задержкой.
         assert_ne!(
             fingerprint(&bound("ccfzf", 1_000), true),
@@ -477,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_narrow_print_notices_can_focus_flipping() {
-        // От него зависит сама развилка Enter: выключился брокер — подъём окна
+        // От него зависит сама развилка Enter: перестал слушать сервер — подъём окна
         // перестал быть возможен, а снимок пикера об этом не знает.
         let a = bound("имя", 1_000);
         assert_ne!(signal_print(&a, true), signal_print(&a, false));
@@ -485,7 +481,7 @@ mod tests {
 
     #[test]
     fn last_input_at_travels_in_seconds_when_known() {
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], Some(1_797_113_000));
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], Some(1_797_113_000));
         assert_eq!(v["lastInputAt"], 1_797_113_000_u64);
     }
 
@@ -493,7 +489,7 @@ mod tests {
     fn no_last_input_means_no_key() {
         // «Не знаю» читатель отличает от «давно не трогал» только по отсутствию
         // ключа, поэтому ни нуля, ни null здесь быть не должно.
-        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, "", &[], None);
+        let v = build_file(&bound("ccfzf", 60_000), "mac-host", 7, 60_000, true, None, &[], None);
         assert!(v.get("lastInputAt").is_none());
     }
 
@@ -519,7 +515,7 @@ mod tests {
         // построению: она меняется каждую секунду и ехать должна сердцебиением.
         let b = bound("ccfzf", 60_000);
         let a = fingerprint(&b, true);
-        let _ = build_file(&b, "mac-host", 7, 60_000, true, "", &[], Some(1_797_113_999));
+        let _ = build_file(&b, "mac-host", 7, 60_000, true, None, &[], Some(1_797_113_999));
         assert_eq!(a, fingerprint(&b, true));
     }
 

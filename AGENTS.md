@@ -38,8 +38,8 @@ MWM_HOST=<ssh host> MWM_BRANCH=<ветка> ./data/scripts/deploy-mac.sh
   заглушки вроде `broker.example`.
 - **Без разрешения Accessibility файл окон не пишется вовсе.** Пустой файл значил
   бы «окон нет» и погасил бы пометки трекеров других машин.
-- **`mqtt.base` трекера — полный префикс вместе с `/windows`**, а у пикера —
-  голый префикс машины. Скопированное значение подпишет мак на чужие топики.
+- **Блок `mqtt:` в живых конфигах не удалять**: трекер его не читает, но там
+  настройки и пароль, и запись из окна настроек обязана их сохранять.
 - **Список `terminals` из конфига заменяет умолчание, а не дополняет его.** Окна
   терминала вне списка трекер не видит и об этом молчит.
 
@@ -51,8 +51,8 @@ MWM_HOST=<ssh host> MWM_BRANCH=<ветка> ./data/scripts/deploy-mac.sh
 | Задача касается | Прочитай | Код |
 |---|---|---|
 | привязки окон к сессиям, заголовков терминалов | `docs/lessons-learned.md`, «Tracking and titles» | `crates/mwm-core/src/{tracker,index,title,diag}.rs` |
-| файла окон и его доставки на агрегатор, двух агрегаторов | `docs/lessons-learned.md`, «Publishing and MQTT», «Two aggregators» | `crates/mwm-core/src/publish.rs`, `src-tauri/src/{deliver,dump}.rs` |
-| MQTT, просьб пикера, `focus: false` на живом брокере | `docs/deploy.md`, «MQTT configuration»; `docs/lessons-learned.md`, «`focus` stays false on a live broker» | `crates/mwm-core/src/request.rs`, `src-tauri/src/mqtt.rs` |
+| файла окон и его доставки на агрегатор, двух агрегаторов | `docs/lessons-learned.md`, «Publishing and HTTP», «Two aggregators» | `crates/mwm-core/src/publish.rs`, `src-tauri/src/{deliver,dump}.rs` |
+| http-сервера, просьб пикера, `focus: false` | `docs/deploy.md`, «HTTP requests»; `docs/lessons-learned.md`, «Publishing and HTTP» | `crates/mwm-core/src/{request,http}.rs`, `src-tauri/src/http.rs` |
 | раскладок: плитка, каскад, свёрнутые окна, `claude-place` | `docs/layouts.md` | `crates/mwm-core/src/{layout,geometry}.rs` |
 | подъёма окон, всего, что трогает macOS | `docs/lessons-learned.md`, «Raising windows» | `src-tauri/src/ax.rs` |
 | меню трея, строки состояния | `docs/tray.md` | `src-tauri/src/main.rs`, `crates/mwm-core/src/status.rs` |
@@ -71,7 +71,7 @@ MWM_HOST=<ssh host> MWM_BRANCH=<ветка> ./data/scripts/deploy-mac.sh
 - Новый ключ конфига — в `config.example.yml`. Терминалы по умолчанию —
   `default_terminals()` и тот же список в образце.
 - Поля файла окон читает [ccfzf-picker](https://github.com/popstas/ccfzf-picker),
-  команды `claude-focus`, `claude-session-unread`, `claude-place` общие с
+  пути `/claude-wt/focus`, `/claude-wt/session-unread`, `/claude-wt/place` общие с
   [windows11-manager](https://github.com/popstas/windows11-manager): переименование
   молча ломает другую сторону.
 - `README.md` — по-английски, `README_ru.md` — подробнее и по-русски; `docs/`

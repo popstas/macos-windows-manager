@@ -8,7 +8,7 @@ mod ax;
 mod config_file;
 mod deliver;
 mod dump;
-mod mqtt;
+mod http;
 mod user_idle;
 
 use mwm_core::config::{config_path, parse_config, Config};
@@ -51,7 +51,7 @@ struct Work(Arc<Mutex<Option<mwm_core::geometry::Bounds>>>);
 ///
 /// Двигать окна из главного потока нельзя: реестр `AXUIElement` не `Send` и
 /// живёт в потоке трекера. Поэтому клик по пункту не расставляет ничего сам, а
-/// кладёт в тот же канал ту же просьбу, что приезжает по MQTT, — и оба входа
+/// кладёт в тот же канал ту же просьбу, что приезжает по http, — и оба входа
 /// сходятся в одной ветке исполнения.
 #[derive(Clone)]
 struct Asking(Arc<Mutex<std::sync::mpsc::Sender<mwm_core::request::Request>>>);
@@ -132,20 +132,20 @@ fn config_file_path() -> std::path::PathBuf {
 /// Патч, обнуляющий ключ, отклоняется явно — на любой глубине.
 ///
 /// `merge_patch` вложенные отображения сливает по ключам, а `null` считает
-/// «не отображением» и подменяет блок целиком — так пропал бы `mqtt.password`,
-/// которого форма настроек никогда не загружает и не присылает обратно.
+/// «не отображением» и подменяет блок целиком — так пропал бы блок, которого
+/// форма настроек не показывает (старый `mqtt:` с паролем).
 /// Сегодняшняя форма такого патча не пришлёт, но если пришлёт когда-нибудь —
 /// лучше внятный отказ здесь, чем молча стёртый пароль.
 ///
 /// Проверка рекурсивная именно из-за пароля: страшен не столько `mqtt: null`
 /// на верхнем уровне, сколько `{"mqtt": {"password": null}}` — тот стирает
-/// ровно тот ключ, ради которого всё слияние и написано.
+/// пароль, которого форма даже не видит.
 fn reject_null_values(patch: &serde_json::Value) -> Result<(), String> {
     if let Some(fields) = patch.as_object() {
         for (key, value) in fields {
             if value.is_null() {
                 return Err(format!(
-                    "patch cannot null out key {key}: null would replace the whole block and wipe what the form did not send (mqtt.password, for one)"
+                    "patch cannot null out key {key}: null would replace the whole block and wipe what the form did not send"
                 ));
             }
             reject_null_values(value)?;
@@ -156,9 +156,9 @@ fn reject_null_values(patch: &serde_json::Value) -> Result<(), String> {
 
 /// Закрыть файл от всех, кроме владельца.
 ///
-/// В конфиге лежит `mqtt.password`, а заводит файл теперь не человек своими
-/// руками, а окно настроек: с обычным umask пароль оказался бы читаем всей
-/// машине. Отказ не фатален — сохранить настройки важнее, чем выставить
+/// В конфиге может лежать пароль (блок `mqtt:` прежних версий), а переписывает
+/// файл не человек своими руками, а окно настроек: с обычным umask пароль
+/// оказался бы читаем всей машине. Отказ не фатален — сохранить настройки важнее, чем выставить
 /// режим, — но и молчать о нём нельзя.
 #[cfg(unix)]
 fn restrict_permissions(path: &std::path::Path) {
@@ -242,7 +242,7 @@ fn run_tracker(
     work: Work,
 ) {
     // Копия при старте — для того, что на лету не меняется: путей состояния и
-    // потока подписки. Всё, что читается каждый оборот, берётся из ячейки
+    // сервера просьб. Всё, что читается каждый оборот, берётся из ячейки
     // внутри цикла.
     let cfg = load_config();
     let mut tracker = Tracker::new(2);
@@ -260,7 +260,7 @@ fn run_tracker(
     // Сказали ли уже про отсутствующее разрешение. Живёт до конца жизни
     // процесса и сбрасывается, когда разрешение появилось.
     let mut told_untrusted = false;
-    let link = mqtt::spawn(&cfg.mqtt, to_requests);
+    let link = http::spawn(cfg.http_port, to_requests);
     // Номер окна каждой сессии на прошлом такте: подъёму нужно окно, а `bound`
     // рассказывает про сессии. Держим рядом, потому что `Registry` знает
     // номера, а не сессии, и связать их может только тот, кто видел оба списка.
@@ -299,7 +299,7 @@ fn run_tracker(
         let cfg = shared.get();
         let features = cfg.features.clone();
         // Ожидание вместо сна: просьба исполняется сразу, а не к следующему
-        // такту. Отсоединение канала (поток подписки умер) — тот же сон:
+        // такту. Отсоединение канала (поток сервера умер) — тот же сон:
         // `recv_timeout` на закрытом канале возвращается мгновенно, и без
         // этой ветки такт превратился бы в горячий цикл.
         match requests.recv_timeout(Duration::from_millis(cfg.tick_ms)) {
@@ -611,7 +611,9 @@ fn run_tracker(
                 pid,
                 now,
                 focus,
-                &cfg.mqtt.base,
+                // Порт — тот, что слушается на самом деле, а не из свежего
+                // конфига: новый порт действует только после перезапуска.
+                link.is_live().then_some((link.port, cfg.http_host.as_str())),
                 // Выключенные снимки не только не пишутся на диск, но и не
                 // публикуются: иначе пикер показывал бы в `^S` раскладки,
                 // которые эта машина больше не ведёт.
@@ -1046,7 +1048,7 @@ fn main() {
             // пунктам меню, и обработчику клавиши, а живут они на главном
             // потоке. Хоткей встаёт раньше, чем собрано меню, — и нажми человек
             // клавишу в этот промежуток, просьбе было бы некуда лечь. Отсюда же
-            // и то, что канал не закроется, останься подписка ненастроенной, —
+            // и то, что канал не закроется, не подними сервер порт, —
             // конец лежит в `Asking` до конца жизни приложения, и `recv_timeout`
             // у трекера не начнёт возвращать `Disconnected` в горячем цикле.
             //
@@ -1443,6 +1445,29 @@ mod tests {
     }
 
     #[test]
+    fn saving_settings_keeps_the_old_mqtt_block() {
+        // Форма этот блок больше не показывает, а стирать его нельзя.
+        let path = temp_config_path("old-mqtt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let block = "mqtt:\n  host: mqtts://broker.example\n  port: 8883\n  ca: /tmp/ca.pem\n  user: picker\n  password: secret\n  base: home/room/mac/windows\n";
+        std::fs::write(&path, format!("sshHost: old\n{block}")).unwrap();
+        super::write_config(&path, &serde_json::json!({"sshHost": "new", "httpPort": 9800})).unwrap();
+        let yaml = |text: &str| serde_yaml::from_str::<serde_yaml::Value>(text).unwrap();
+        let saved = yaml(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(saved.get("mqtt"), yaml(block).get("mqtt"));
+        assert_eq!(saved.get("httpPort").and_then(|v| v.as_u64()), Some(9800));
+    }
+
+    #[test]
+    fn the_window_file_names_the_port_that_is_really_listening() {
+        let src = tracker_source();
+        assert!(
+            src.contains("link.is_live().then_some((link.port, cfg.http_host.as_str()))"),
+            "адрес — только пока слушаем, и порт тот, на котором слушаем"
+        );
+    }
+
+    #[test]
     fn write_config_backs_up_once() {
         // Второе сохранение затёрло бы единственную копию исходного файла его
         // же, уже применённым, состоянием — и комментарии человека пропали бы
@@ -1524,13 +1549,13 @@ mod tests {
             "placement", "snapshots", "requests", "localSource", "showMinimized",
             "sshHost", "remoteDir", "windowHost",
             "terminals", "tickMs", "dumpCacheMs",
-            "host", "port", "user", "password", "base",
+            "httpPort", "httpHost",
         ] {
             assert!(page.contains(key), "поле {key} пропало из формы");
         }
         assert!(
             page.contains("after restart"),
-            "группа MQTT обязана честно говорить, что действует после перезапуска"
+            "поле порта обязано честно говорить, что действует после перезапуска"
         );
         // Вкладка Log — единственный способ увидеть лог у приложения,
         // запущенного из `.app`: stderr оттуда уходит в никуда. Пропади она из
@@ -1644,7 +1669,7 @@ mod tests {
     fn both_ways_to_ask_for_a_layout_end_in_one_branch() {
         // Соль связки: пункт трея ничего не двигает сам — реестр окон не `Send`
         // и живёт в потоке трекера. Он кладёт в канал ту же просьбу, что
-        // приезжает по MQTT. Разойдись эти дороги — раскладок стало бы две, и
+        // приезжает по http. Разойдись эти дороги — раскладок стало бы две, и
         // чинить пришлось бы обе.
         let src = tracker_source();
         assert!(
@@ -1653,7 +1678,7 @@ mod tests {
         );
         assert!(
             src.contains("mwm_core::request::Request::Arrange { mode, ids: Vec::new() }"),
-            "просьба из меню — та же, что приезжает по MQTT"
+            "просьба из меню — та же, что приезжает по http"
         );
         assert_eq!(
             src.matches("Request::Arrange { mode, ids } =>").count(),

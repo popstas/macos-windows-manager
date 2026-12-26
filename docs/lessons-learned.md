@@ -164,7 +164,8 @@ certificate with the name in `MWM_SIGN_ID`.
 
 **Signing at deploy time does preserve granted permissions — where there is
 something to sign with.** On the machine that has the certificate, after a
-rebuild and restart the tracker brought the broker connection straight up
+rebuild and restart the tracker (an MQTT client at the time) brought the broker
+connection straight up
 (`focus: true` in the published windows file within a minute of start) and kept
 publishing; neither Local Network nor Accessibility had to be granted again.
 `mqtt connection lost: No route to host` lines in `/tmp/mwm.err.log` at restart
@@ -172,45 +173,32 @@ are attempts made before the connection came up, not a permission refusal — te
 them apart by the last write time in the log and by `focus` in a fresh windows
 file.
 
-## Publishing and MQTT
+## Publishing and HTTP
 
-**`focus` in the windows file is advertised from a live connection, not from a
-constructed client.** `Client::new` in rumqttc returns a client immediately,
-before any network; only a `ConnAck` from the broker makes the connection live,
-and only after it does `is_live()` in `src-tauri/src/mqtt.rs` start answering
-yes. Advertising the ability to raise a window earlier would hand the human a
-silent Enter in the picker — worse than an open terminal.
+**`focus` and `http` in the windows file are advertised only while the server
+listens** (`is_live()` in `src-tauri/src/http.rs`). Advertising the ability to
+raise a window earlier would hand the human a silent Enter in the picker — worse
+than an open terminal.
 
-### `focus` stays false on a live broker
+### The HTTP server is our own, not `tiny_http`
 
-This is the *second* permission, not the first. macOS 26 gave applications a
-separate Local Network toggle (System Settings → Privacy & Security → Local
-Network) and without it will not let a socket through to a machine on the same
-network — brand new, sitting next to the long-familiar Accessibility.
+`tiny_http` 0.12.0 allocates the whole declared `Content-Length` when a request
+is dropped with its body unread: one request with `Content-Length:
+100000000000000` aborts the process (`memory allocation ... failed`), even after
+replying 413. Do not bring the dependency back.
 
-The symptom in stderr is `mqtt connection lost: I/O: No route to host (os error
-65)`, once per `RETRY`, on a live broker with correct credentials:
-`mosquitto_sub` with the same login and address connects, `nc -z <broker> 1883`
-says "succeeded", the name resolves to a single IPv4 address.
+### A socket the tracker opens itself needs Local Network on macOS 26
 
-The usual checks lie here not because someone made a mistake but because they go
-out through a different binary. Both the session dump (`dump.rs`) and the
-windows file delivery (`deliver.rs`) have always reached the network through
-`ssh` launched as a separate process — and that process has its own TCC record,
-where `/usr/bin/ssh` already holds the permission. A probe using
-`/usr/bin/python3` proves no more, even launched from the same `gui/<uid>`
-launchd domain the tracker lives in: that is another system binary with someone
-else's TCC record.
-
-`rumqttc` in `mqtt.rs` is the first socket the tracker opens **itself**, and the
-first thing that ever needed this permission. Like Accessibility, it is held by
-the binary's signature: on a linker-signed binary it will drop on the very next
-build.
+Paid for while the tracker was an MQTT client. macOS 26 has a separate Local
+Network toggle (System Settings → Privacy & Security → Local Network) and
+without it will not let a socket through to a machine on the same network: `No
+route to host (os error 65)` on a live server, while `nc`, `ssh` and the system
+python succeed, because each has its own TCC record. It is held by the binary's
+signature, like Accessibility. It matters again the day the tracker dials out.
 
 **Without a log on that side, the cause is invisible.** A launchd job without
-`StandardErrorPath` drops the tracker's whole stderr into nothing — not a line
-in `Console.app` or `log show` — and a connection refusal looks like the absence
-of a cause. Setting up both paths: [launchagent.md](launchagent.md).
+`StandardErrorPath` drops the tracker's whole stderr into nothing. Setting up
+both paths: [launchagent.md](launchagent.md).
 
 ## Raising windows
 

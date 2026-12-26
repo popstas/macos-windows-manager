@@ -6,6 +6,7 @@ pub mod publish;
 pub mod config;
 pub mod diag;
 pub mod geometry;
+pub mod http;
 pub mod index;
 pub mod layout;
 pub mod log;
