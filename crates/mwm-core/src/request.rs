@@ -64,13 +64,19 @@ fn arrange_of(body: &Value) -> Option<Request> {
     // Нет ключа — все окна; есть, но не список — отказ, а не «тоже все».
     let ids = match body.get("ids") {
         None => Vec::new(),
-        Some(list) => list
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        Some(list) => {
+            let list = list.as_array()?;
+            let ids: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ids.is_empty() && !list.is_empty() {
+                return None;
+            }
+            ids
+        }
     };
     Some(Request::Arrange { mode: Layout::from_name(name)?, ids })
 }
@@ -184,7 +190,7 @@ mod tests {
     fn ids_of_the_wrong_shape_do_not_mean_every_window() {
         // Пустой список — «разложи всё»; мусор на его месте так читаться не
         // должен.
-        for ids in ["\"a\"", "null", "{}", "7"] {
+        for ids in ["\"a\"", "null", "{}", "7", "[17,\" \"]"] {
             let body = format!("{{\"mode\":\"tile\",\"ids\":{ids}}}");
             assert_eq!(code(post("/claude-wt/place", &body)), 400, "{ids}");
         }
