@@ -60,7 +60,8 @@ bodies of windows11-manager:
 
 An accepted request answers `200 {"ok":true}`; a refusal answers with its code
 and `{"error": "<reason>"}`: 403 for a request with an `Origin` header, 404 and
-405 for another path or method, 400 for a bad body, 413 over 64 KB.
+405 for another path or method, 400 for a bad body, 413 over 64 KB, 503 when
+64 requests are already waiting for the tracker.
 
 While the server listens, the window file carries `http: {port, host?}`, with
 `host` taken from `httpHost`; without it the picker uses the machine name. With

@@ -61,17 +61,17 @@ pub fn route(method: &str, path: &str, origin: Option<&str>, body: &str) -> Repl
 /// Список сессий необязателен: пустой не отказ, а «разложи всё, что ведёшь».
 fn arrange_of(body: &Value) -> Option<Request> {
     let name = body.get("mode")?.as_str()?;
-    let ids = body
-        .get("ids")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Нет ключа — все окна; есть, но не список — отказ, а не «тоже все».
+    let ids = match body.get("ids") {
+        None => Vec::new(),
+        Some(list) => list
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
     Some(Request::Arrange { mode: Layout::from_name(name)?, ids })
 }
 
@@ -177,6 +177,16 @@ mod tests {
         // Имя раскладки, которого мы не знаем, — отказ, а не расстановка наугад.
         for body in ["", "tile", "{}", "{\"mode\":\"mosaic\"}"] {
             assert_eq!(code(post("/claude-wt/place", body)), 400, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn ids_of_the_wrong_shape_do_not_mean_every_window() {
+        // Пустой список — «разложи всё»; мусор на его месте так читаться не
+        // должен.
+        for ids in ["\"a\"", "null", "{}", "7"] {
+            let body = format!("{{\"mode\":\"tile\",\"ids\":{ids}}}");
+            assert_eq!(code(post("/claude-wt/place", &body)), 400, "{ids}");
         }
     }
 

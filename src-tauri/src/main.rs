@@ -54,7 +54,7 @@ struct Work(Arc<Mutex<Option<mwm_core::geometry::Bounds>>>);
 /// кладёт в тот же канал ту же просьбу, что приезжает по http, — и оба входа
 /// сходятся в одной ветке исполнения.
 #[derive(Clone)]
-struct Asking(Arc<Mutex<std::sync::mpsc::Sender<mwm_core::request::Request>>>);
+struct Asking(Arc<Mutex<std::sync::mpsc::SyncSender<mwm_core::request::Request>>>);
 
 /// Есть ли сейчас разрешение Accessibility.
 ///
@@ -106,6 +106,10 @@ const LAYOUT_ITEMS: usize = 3;
 /// Второй сверху: под строкой состояния, над `Quit`. Место у него постоянное —
 /// пункт, который приходит и уходит, не должен ещё и прыгать по меню.
 const GRANT_POSITION: usize = 1;
+
+/// Сколько просьб ждут такта. Дальше — отказ: трекер разбирает очередь за один
+/// оборот, и копить её без предела не из чего.
+const REQUEST_QUEUE: usize = 64;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -238,7 +242,7 @@ fn run_tracker(
     shared: Shared,
     windows: Windows,
     requests: std::sync::mpsc::Receiver<mwm_core::request::Request>,
-    to_requests: std::sync::mpsc::Sender<mwm_core::request::Request>,
+    to_requests: std::sync::mpsc::SyncSender<mwm_core::request::Request>,
     work: Work,
 ) {
     // Копия при старте — для того, что на лету не меняется: путей состояния и
@@ -308,9 +312,7 @@ fn run_tracker(
                 // Разгребается вся очередь, а не одна просьба: иначе каждая
                 // стоила бы полного такта с перечислением окон и, возможно,
                 // походом за дампом по ssh.
-                while let Ok(next) = requests.try_recv() {
-                    pending.push(next);
-                }
+                pending.extend(requests.try_iter().take(REQUEST_QUEUE));
                 for req in pending {
                     // Очередь вычитывается всегда, а исполняется по флагу:
                     // невычитанные просьбы копились бы в канале и хлынули бы
@@ -1004,7 +1006,7 @@ fn ask(app: &tauri::AppHandle, mode: mwm_core::layout::Layout) {
     // порядком подписаны пункты меню.
     let req = mwm_core::request::Request::Arrange { mode, ids: Vec::new() };
     let asking = app.state::<Asking>();
-    let sent = asking.0.lock().map_err(|e| e.to_string()).and_then(|tx| tx.send(req).map_err(|e| e.to_string()));
+    let sent = asking.0.lock().map_err(|e| e.to_string()).and_then(|tx| tx.try_send(req).map_err(|e| e.to_string()));
     if let Err(e) = sent {
         mwm_log!("cannot ask for a layout: {e}");
     }
@@ -1055,7 +1057,7 @@ fn main() {
             // `Mutex` не ради гонки за отправку — `Sender` и так `Send`, — а
             // ради `Sync`: обработчик меню обязан быть им, а `Sender` сам по
             // себе не `Sync`.
-            let (to_requests, requests) = std::sync::mpsc::channel();
+            let (to_requests, requests) = std::sync::mpsc::sync_channel(REQUEST_QUEUE);
             let asking = Asking(Arc::new(Mutex::new(to_requests.clone())));
             app.manage(asking);
 

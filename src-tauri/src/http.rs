@@ -15,7 +15,7 @@ use mwm_core::request::Request;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ const MAX_CONNECTIONS: usize = 16;
 /// Сколько непрочитанного хвоста дослушать после ответа.
 const MAX_DRAIN: u64 = 1024 * 1024;
 
-type Handler = fn(&TcpStream, &Sender<Request>, Duration);
+type Handler = fn(&TcpStream, &SyncSender<Request>, Duration);
 
 pub struct Link {
     live: Arc<AtomicBool>,
@@ -53,11 +53,11 @@ impl Link {
 /// Канал заводит не этот модуль: тот же конец нужен пунктам меню трея, а те
 /// живут на главном потоке. Отсюда и `tx` в аргументах — сервер лишь один из
 /// двух источников просьб.
-pub fn spawn(port: u16, tx: Sender<Request>) -> Link {
+pub fn spawn(port: u16, tx: SyncSender<Request>) -> Link {
     spawn_with(port, tx, RETRY)
 }
 
-fn spawn_with(port: u16, tx: Sender<Request>, retry: Duration) -> Link {
+fn spawn_with(port: u16, tx: SyncSender<Request>, retry: Duration) -> Link {
     let live = Arc::new(AtomicBool::new(false));
     let worker_live = live.clone();
     std::thread::spawn(move || {
@@ -96,7 +96,7 @@ impl Drop for Slot {
     }
 }
 
-fn serve(listener: TcpListener, tx: Sender<Request>, deadline: Duration, handler: Handler) {
+fn serve(listener: TcpListener, tx: SyncSender<Request>, deadline: Duration, handler: Handler) {
     let open = Arc::new(AtomicUsize::new(0));
     let mut told = String::new();
     for stream in listener.incoming() {
@@ -131,12 +131,12 @@ fn serve(listener: TcpListener, tx: Sender<Request>, deadline: Duration, handler
     }
 }
 
-fn handle(stream: &TcpStream, tx: &Sender<Request>, deadline: Duration) {
+fn handle(stream: &TcpStream, tx: &SyncSender<Request>, deadline: Duration) {
     let mut io = Timed { stream, until: Instant::now() + deadline };
-    let (code, body, request) = answer(read_request(&mut io));
-    if let Some(request) = request {
-        // Читателя не стало — трекер остановлен, отвечать иначе не на что.
-        let _ = tx.send(request);
+    let (mut code, mut body, request) = answer(read_request(&mut io));
+    // Порт без токена: очередь ограничена, и лишняя просьба получает отказ.
+    if request.is_some_and(|request| tx.try_send(request).is_err()) {
+        (code, body, _) = answer(Err((503, "the tracker is busy")));
     }
     if io.write_all(response(code, &body).as_bytes()).is_err() {
         return;
@@ -200,7 +200,7 @@ mod tests {
     fn start(deadline: Duration, handler: Handler) -> (u16, Receiver<Request>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || serve(listener, tx, deadline, handler));
         (port, rx)
     }
@@ -237,6 +237,18 @@ mod tests {
         assert!(reply.contains("\r\nConnection: close\r\n"), "{reply}");
         assert!(reply.ends_with(r#"{"ok":true}"#), "{reply}");
         assert_eq!(rx.recv_timeout(WAIT), Ok(Request::Focus(SID.to_string())));
+    }
+
+    #[test]
+    fn a_full_queue_is_refused_not_grown() {
+        // Очередь на одну просьбу, читать её некому.
+        let (port, rx) = start(DEADLINE, handle);
+        assert!(ask(port, &focus()).starts_with("HTTP/1.1 200 "));
+        let reply = ask(port, &focus());
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+        assert!(reply.contains(r#"{"error":"#), "{reply}");
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "отказанная просьба в очередь не встала");
     }
 
     #[test]
@@ -286,7 +298,7 @@ mod tests {
         assert!(ask(port, &focus()).starts_with("HTTP/1.1 200 "));
     }
 
-    fn panics_on_bang(stream: &TcpStream, tx: &Sender<Request>, deadline: Duration) {
+    fn panics_on_bang(stream: &TcpStream, tx: &SyncSender<Request>, deadline: Duration) {
         let mut first = [0];
         if stream.peek(&mut first).is_ok() && first[0] == b'!' {
             panic!("проверка: паника в обработчике");
@@ -341,7 +353,7 @@ mod tests {
     fn a_busy_port_is_retried_until_it_frees() {
         let occupant = TcpListener::bind("0.0.0.0:0").unwrap();
         let port = occupant.local_addr().unwrap().port();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let link = spawn_with(port, tx, Duration::from_millis(20));
         std::thread::sleep(Duration::from_millis(150));
         assert!(!link.is_live(), "занятый порт — не «слушаем»");
