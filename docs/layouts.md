@@ -103,15 +103,13 @@ and inside the right edge (eight on a laptop). After that it restarts from the
 top-left corner: windows that ran out of steps have nothing left to be offered,
 however it is counted.
 
-## Layout requests over MQTT
+## Layout requests over HTTP
 
-The same thing is requested with a `claude-place` message carrying
+The same thing is requested with `POST /claude-wt/place` carrying
 `{"mode": "tile"|"cascade", "ids": [...]}`, where `ids` set the order. An empty
-or absent list means "all bound windows, in this machine's order"; a bare
-`tile` or `cascade` string in the body is understood the same way — that is what
-the panel sends.
+or absent list means "all bound windows, in this machine's order".
 
-The `requests` toggle in the settings silences MQTT requests but not the menu
+The `requests` toggle in the settings silences picker requests but not the menu
 items: there a human is pressing by hand. The `placement` toggle does not touch
 layouts at all — it is about returning a window to its remembered place when it
 opens, which is a separate thing.

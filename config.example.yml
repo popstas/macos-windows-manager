@@ -42,7 +42,8 @@ terminals:
 #   placement: true
 #   # Keep layout snapshots (the ^S list in the picker).
 #   snapshots: true
-#   # Serve requests arriving over MQTT: raise a window, mark a session unread.
+#   # Serve requests from the picker: raise a window, mark a session unread,
+#   # lay windows out.
 #   # Switched off, the tracker also stops announcing `focus` in its window
 #   # file — a picker that offers Enter and does nothing is worse than a
 #   # terminal opened by hand.
@@ -69,45 +70,20 @@ terminals:
 #   # in the tray menu worded the other way round: "Ignore minimized windows".
 #   showMinimized: true
 
-# Broker through which requests to raise a window and to mark a session unread
-# arrive. Without this block the tracker works as before — it lists windows and
-# writes its file — but it neither subscribes nor announces that it can raise a
-# window.
+# Requests from the picker — raise a window, mark a session unread, lay windows
+# out — arrive over HTTP on this port, with the same paths as
+# windows11-manager. Changing it takes effect after a restart. While the port is
+# busy the tracker keeps publishing windows, without `focus` and `http`, and
+# tries again every few seconds.
 #
-# Both `host` and `base` are needed for the broker to count as configured:
-# without the second there is nowhere to subscribe, and guessing someone else's
-# prefix is not allowed.
-#
-# The password lives here rather than arriving from somewhere else: the tray has
-# neither a frontend nor command-line arguments, and argv is visible in the
-# process list.
-# mqtt:
-#   # A bare name or `mqtt://name[:port]` is plain text, `mqtts://name[:port]` is
-#   # TLS. Any other form (another scheme, a login or a path in the address, a bad
-#   # port) switches the broker off.
-#   host: mqtts://broker.example
-#   # A port in `host` wins over this one. Default: 1883, or 8883 with `mqtts://`.
-#   # port: 8883
-#   # Absolute path to a PEM file with the only root certificate to trust. By
-#   # default the Mozilla roots built into the app are trusted; the system
-#   # keychain is never consulted. An unreadable file means no connection: there
-#   # is no fallback to the built-in roots. Only used with `mqtts://`.
-#   # ca: /Users/you/.config/macos-windows-manager/ca.pem
-#   user: picker
-#   password: secret
-#   # Topic prefix of this machine; the subscription goes to `<base>/#`. It has
-#   # to differ between machines: the same base on the Mac and on the Windows
-#   # box would collide their subscriptions, and a request addressed to one
-#   # would go off to be carried out by the other.
-#   #
-#   # This is NOT the same value as `mqtt.base` in the picker's config, and
-#   # copying one into the other is wrong. There `base` is the bare machine
-#   # prefix (say, `home/room/mac`), to which the picker itself appends
-#   # `/windows` when addressing the tracker. Here it is the full address with
-#   # that tail already on it, taken as is. The picker's value copied unchanged
-#   # would subscribe the Mac to someone else's prefix — it would start hearing
-#   # requests addressed to the Windows box.
-#   base: home/room/mac/windows
+# There is no token: anyone who can reach the port can raise and rearrange
+# windows. Requests carrying an `Origin` header are refused, so a page opened in
+# a browser cannot.
+# httpPort: 9722
+
+# Name or address at which other machines reach this one; goes into the window
+# file next to the port. Empty: the reader uses the name of this machine.
+# httpHost: my-mac.example
 
 # Poll interval in milliseconds when the window is visible.
 # tickMs: 1000

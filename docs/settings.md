@@ -1,18 +1,14 @@
 # Settings window
 
-`Settings` in the tray menu opens a config editor with four groups:
+`Settings` in the tray menu opens a config editor with three groups:
 
-- **Features** — toggles for window placement, layout snapshots, MQTT requests
+- **Features** — toggles for window placement, layout snapshots, picker requests
   and laying out minimized windows. All on by default, all limited to terminal
   windows.
-- **Connection** — `sshHost`, `remoteDir`, `windowHost`.
+- **Connection** — `sshHost`, `remoteDir`, `windowHost`, `httpPort`,
+  `httpHost`. See [deploy.md](deploy.md#http-requests).
 - **Windows** — the `terminals` list (one bundle id per line), `tickMs`,
   `dumpCacheMs`.
-- **MQTT** — host, port, user, password and the topic prefix. The host may carry
-  a scheme and a port (`mqtts://broker.example:8883`); a port given there wins
-  over the port field, even a filled one. `mqtt.ca` is not in the form — set it
-  in `config.yaml` by hand; a save leaves it untouched. See
-  [deploy.md](deploy.md#mqtt-configuration).
 
 Every key is documented in `config.example.yml`.
 
@@ -24,9 +20,8 @@ does not repeat the hint — it *is* the effective value.
 
 ## Saving
 
-Save writes only what was touched. An empty password field is not written at all
-— otherwise `Save`, pressed for the sake of a neighbouring field, would erase a
-stored password.
+Save writes only what was touched. Keys the form does not show, such as an old
+`mqtt:` block, are left as they were.
 
 A key cannot be deleted through the form: clearing a filled field is refused
 with a request to remove the key from `config.yaml` by hand, because the writer
@@ -37,16 +32,16 @@ deliberately absent from the form and survives a save untouched.
 preserved.** The previous file is put next to it as `config.yaml.bak` — once,
 before the first rewrite, so that a second save does not overwrite the backup
 with an already-applied state. Both the file and the backup get `0600`
-permissions: the config holds `mqtt.password`.
+permissions: the config may hold a password in an old `mqtt:` block.
 
 ## When changes take effect
 
-Everything except the MQTT group takes effect on the next tick: the tracker
+Everything except `httpPort` takes effect on the next tick: the tracker
 re-reads its settings every round, no restart needed. Editing the same keys by
 hand in `config.yaml` is picked up the same way.
 
-The broker fields are marked "takes effect after restart" in the form — the
-subscription thread is started at launch and cannot be stopped.
+The port is marked "takes effect after restart" in the form — the server is
+started at launch.
 
 ## What the toggles actually switch off
 
@@ -60,9 +55,9 @@ subscription thread is started at launch and cannot be stopped.
 
 ## The Log tab
 
-A fifth tab shows what the tracker has been writing to stderr: which window it
+A fourth tab shows what the tracker has been writing to stderr: which window it
 sees but cannot hand to a session, why a layout did not apply, what happened to
-MQTT. Started from the status bar under launchd, those lines used to go nowhere.
+the HTTP server. Started from the status bar under launchd, those lines used to go nowhere.
 
 The last thousand lines, newest at the bottom, each stamped with a date and
 time — so a line can be matched against what was happening at the same moment on
