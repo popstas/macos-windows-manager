@@ -83,9 +83,13 @@ fn arrange_of(body: &Value) -> Option<Request> {
 }
 
 /// Id сессии из тела `{"id": …}`.
+///
+/// Незнакомый id уезжает в лог и в строку трея, поэтому переносы строк и
+/// простыни отсекаются здесь: настоящий id — это uuid.
 fn id_of(body: &Value) -> Option<String> {
     let id = body.get("id")?.as_str()?.trim();
-    (!id.is_empty()).then(|| id.to_string())
+    let sane = !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control);
+    sane.then(|| id.to_string())
 }
 
 #[cfg(test)]
@@ -203,6 +207,17 @@ mod tests {
         for ids in ["\"a\"", "null", "{}", "7", "[17,\" \"]"] {
             let body = format!("{{\"mode\":\"tile\",\"ids\":{ids}}}");
             assert_eq!(code(post("/claude-wt/place", &body)), 400, "{ids}");
+        }
+    }
+
+    #[test]
+    fn an_id_that_could_forge_a_log_line_is_refused() {
+        // Незнакомый id уезжает в лог и в строку трея как есть.
+        let long = "a".repeat(129);
+        for id in ["a\\nfake line", "a\\u001b[2J", long.as_str()] {
+            let body = format!("{{\"id\":\"{id}\"}}");
+            assert_eq!(code(post("/claude-wt/focus", &body)), 400, "{id}");
+            assert_eq!(code(post("/claude-wt/session-unread", &body)), 400, "{id}");
         }
     }
 
