@@ -553,7 +553,8 @@ fn run_tracker(
         // Одно значение на оба применения. Разойдись они — отпечаток не заметил
         // бы смены флага, и файл окон дожил бы со старым `focus` до
         // сердцебиения.
-        let focus = link.is_live() && features.requests;
+        let listening = link.is_live();
+        let focus = listening && features.requests;
 
         let print = fingerprint(&bound, focus);
 
@@ -615,7 +616,7 @@ fn run_tracker(
                 focus,
                 // Порт — тот, что слушается на самом деле, а не из свежего
                 // конфига: новый порт действует только после перезапуска.
-                link.is_live().then_some((link.port, cfg.http_host.as_str())),
+                listening.then_some((link.port, cfg.http_host.as_str())),
                 // Выключенные снимки не только не пишутся на диск, но и не
                 // публикуются: иначе пикер показывал бы в `^S` раскладки,
                 // которые эта машина больше не ведёт.
@@ -1464,9 +1465,12 @@ mod tests {
     fn the_window_file_names_the_port_that_is_really_listening() {
         let src = tracker_source();
         assert!(
-            src.contains("link.is_live().then_some((link.port, cfg.http_host.as_str()))"),
+            src.contains("listening.then_some((link.port, cfg.http_host.as_str()))"),
             "адрес — только пока слушаем, и порт тот, на котором слушаем"
         );
+        // Спрошенный дважды за такт, сервер мог бы подняться между вызовами:
+        // в файле оказался бы адрес рядом с `focus: false`.
+        assert_eq!(src.matches("link.is_live()").count(), 1, "ответ берётся раз за такт");
     }
 
     #[test]
@@ -1870,7 +1874,7 @@ mod tests {
         // терминала.
         let src = tracker_source();
         assert!(
-            src.contains("let focus = link.is_live() && features.requests;"),
+            src.contains("let focus = listening && features.requests;"),
             "focus должен считаться от живого соединения И включённого флага"
         );
         // Отпечаток считается от того же значения: иначе выключенный тумблер
