@@ -66,11 +66,12 @@ fn arrange_of(body: &Value) -> Option<Request> {
         None => Vec::new(),
         Some(list) => {
             let list = list.as_array()?;
+            let mut seen = std::collections::HashSet::new();
             let ids: Vec<String> = list
                 .iter()
                 .filter_map(|v| v.as_str())
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
                 .collect();
             if ids.is_empty() && !list.is_empty() {
                 return None;
@@ -184,6 +185,15 @@ mod tests {
         for body in ["", "tile", "{}", "{\"mode\":\"mosaic\"}"] {
             assert_eq!(code(post("/claude-wt/place", body)), 400, "{body:?}");
         }
+    }
+
+    #[test]
+    fn a_repeated_id_takes_one_cell() {
+        // Иначе окно двигалось бы дважды, а в сетке осталась бы дыра.
+        assert_eq!(
+            post("/claude-wt/place", "{\"mode\":\"tile\",\"ids\":[\"b\",\"a\",\" b \"]}"),
+            Reply::Do(Request::Arrange { mode: Layout::Tile, ids: vec!["b".to_string(), "a".to_string()] })
+        );
     }
 
     #[test]
