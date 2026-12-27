@@ -293,384 +293,387 @@ fn run_tracker(
     let local_windows_dir = mwm_core::config::local_windows_dir(&std::env::var("HOME").unwrap_or_default());
     let pid = std::process::id();
     loop {
-        // Настройки берутся один раз за оборот, а не по месту: иначе половина
-        // такта работала бы по старым флагам, половина по новым, и объяснить
-        // человеку увиденное было бы нечем.
-        //
-        // Затеняет внешний `cfg` намеренно: всё, что ниже, обязано смотреть на
-        // свежие настройки, и «забыл переименовать» здесь означало бы тихо
-        // работающий по старому кусок такта.
-        let cfg = shared.get();
-        let features = cfg.features.clone();
-        // Ожидание вместо сна: просьба исполняется сразу, а не к следующему
-        // такту. Отсоединение канала (поток сервера умер) — тот же сон:
-        // `recv_timeout` на закрытом канале возвращается мгновенно, и без
-        // этой ветки такт превратился бы в горячий цикл.
-        match requests.recv_timeout(Duration::from_millis(cfg.tick_ms)) {
-            Ok(req) => {
-                let mut pending = vec![req];
-                // Разгребается вся очередь, а не одна просьба: иначе каждая
-                // стоила бы полного такта с перечислением окон и, возможно,
-                // походом за дампом по ssh.
-                pending.extend(requests.try_iter().take(REQUEST_QUEUE));
-                for req in pending {
-                    // Очередь вычитывается всегда, а исполняется по флагу:
-                    // невычитанные просьбы копились бы в канале и хлынули бы
-                    // все разом в тот момент, когда человек вернёт тумблер.
-                    if !features.requests {
-                        continue;
-                    }
-                    // `None` значит «раскладывать всё»: список свёрнутых
-                    // нужен раскладке, только когда их велено пропускать, и
-                    // пустой список вместо признака заставил бы каждую
-                    // просьбу выяснять, что именно значит «никого не
-                    // пропускаем».
-                    let skip = (!features.show_minimized).then_some(&minimized);
-                    let note = serve(&req, &mut tracker, &registry, &window_of, skip, &work);
-                    if let Some(note) = note {
-                        mwm_log!("{note}");
-                        *status.0.lock().unwrap() = note;
-                    }
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(Duration::from_millis(cfg.tick_ms));
-            }
-        }
-        // Ответ системы объявляется всем, кому он нужен, а не только этой
-        // ветке: по нему поток меню решает, показывать ли пункт «выдать
-        // разрешение». Спрашивать второй раз из того потока — значит позволить
-        // двум ответам разойтись.
-        let is_trusted = ax::trusted();
-        trusted.0.store(is_trusted, Ordering::Relaxed);
-        if !is_trusted {
-            *status.0.lock().unwrap() = "Accessibility not granted".to_string();
-            // Список окон уходит из меню вместе с разрешением: без него такт
-            // до окон не доходит вовсе, и оставшиеся пункты называли бы окна,
-            // про которые трекер уже ничего не знает.
-            windows.0.lock().unwrap().clear();
-            // Один раз на потерю разрешения, а не каждый такт: жалоба длинная,
-            // а такт секундный — в логе она вытеснила бы всё остальное за
-            // минуту. Латч сбрасывается ниже, когда разрешение снова есть, так
-            // что о повторной потере человек узнает снова.
-            if !told_untrusted {
-                let exe = std::env::current_exe().ok();
-                for line in mwm_core::permissions::accessibility_missing(exe.as_deref()).lines() {
-                    mwm_log!("{line}");
-                }
-                told_untrusted = true;
-            }
-            continue;
-        }
-        told_untrusted = false;
-        let now = now_ms();
-        let seen = ax::list_windows(&mut registry, &cfg.terminals);
-        // Список незнакомых заголовков — с прошлого такта, и это правильно:
-        // за дампом идут до тика, а узнают о незнакомом заголовке из него.
-        // Отставание в один такт стоит секунды, а спрашивать дважды за оборот
-        // стоило бы второго ssh.
-        let wanted = !tracker.unresolved().is_empty();
-        // Просьба привязавшегося окна — с прошлого такта и по той же причине,
-        // что и `wanted`: за дампом идут до тика. Срока годности она не
-        // спрашивает — см. `Cache::get`.
-        let just_bound = !tracker.just_bound().is_empty();
-        let index = cache.get(&cfg, now, wanted, just_bound).clone();
-        tracker.tick(&seen, &index, now);
-        // Расстановка — здесь и только здесь: реестр окон не `Send` и живёт в
-        // этом потоке. Клампинг считается в момент расстановки, а не при
-        // запоминании: экраны могли смениться, пока сессия была закрыта.
-        let screens = ax::displays();
-        // Жалоба на расстановку копится до конца такта, а не пишется в трей
-        // сразу: итог такта ниже переписывает ту же ячейку целиком и затирал
-        // бы её в том же обороте. В stderr она оставалась, но трей —
-        // единственный канал, где человек видит отказ, не читая логов.
-        let mut place_note = String::new();
-        // Выключается только сама расстановка. Слоты продолжают вестись, и
-        // `state.json` продолжает писаться: иначе выключенный тумблер стирал бы
-        // человеку запомненные места, и вернувший его обратно не вернул бы их.
-        if features.placement {
-            for (window_id, want) in tracker.placements() {
-                let target = mwm_core::geometry::clamp_to_displays(want, &screens);
-                if let Err(e) = ax::place(&registry, window_id, target) {
-                    // Молчать нельзя: «поставил» и «не смог» отличаются только этим.
-                    mwm_log!("place failed: {e}");
-                    place_note = format!("place failed: {e}");
-                }
-            }
-        }
-        let bound = tracker.bound();
-        // Подписи для меню собираются каждый такт, а не в ветке публикации:
-        // окна ведутся и тогда, когда посылка не удалась, и меню обязано
-        // показывать то, что ведёт трекер, а не то, что уехало читателю.
-        //
-        // Порядок — по подписи. `bound` разложен по идентификатору сессии, то
-        // есть по uuid: человеку это случайный порядок, вдобавок он менялся бы
-        // от такта к такту, стоит одному окну закрыться.
-        {
-            let mut labels: Vec<String> = bound
-                .values()
-                .map(|b| mwm_core::status::window_item_label(&b.title, &b.app))
-                .collect();
-            labels.sort();
-            *windows.0.lock().unwrap() = labels;
-        }
-        // Сессия ↔ окно. Заголовок — единственное, что есть у обоих списков:
-        // `Seen` знает номер окна, `Bound` — сессию, и оба знают, как окно
-        // называется. У `Bound` заголовок уже очищен от значка состояния,
-        // поэтому и здесь он чистится перед сравнением.
-        window_of.clear();
-        for (sid, b) in &bound {
-            if let Some(w) = seen
-                .iter()
-                .find(|w| mwm_core::title::strip_decoration(&w.title) == b.title)
-            {
-                window_of.insert(sid.clone(), w.id);
-            }
-        }
-        minimized.clear();
-        minimized.extend(seen.iter().filter(|w| w.minimized).map(|w| w.id));
-        // Считаются свёрнутые среди ведомых, а не среди всех виденных: под
-        // строкой состояния стоят пункты ведомых окон, и число, посчитанное по
-        // другому множеству, говорило бы не про тот список, который человек
-        // под ним видит. Признак берётся у привязки, а не у номера окна: то же
-        // значение уезжает читателю файлом окон, и второй счёт разошёлся бы с
-        // ним на первой же правке.
-        let minimized_tracked = bound.values().filter(|b| b.minimized).count();
-        // Окна, которые видно, но которые никому не достались. Правило
-        // совпадения то же, что у `window_of` строкой выше, и это не совпадение:
-        // «окно не нашло своей сессии» обязано значить ровно обратное тому, что
-        // значит «сессия нашла своё окно», иначе жалоба говорила бы о другом
-        // событии, чем то, на которое жалуются.
-        //
-        // Окно, назвавшееся именем приложения, потерянным не считается: про
-        // него платформа ничего не сказала (см. `Seen.nameless`), и такой такт
-        // трекер пропускает целиком. Считай их здесь — и каждое гашение экрана
-        // выглядело бы в логе поломкой, то есть жалоба приходила бы ровно на
-        // работающую починку.
-        let unbound: Vec<String> = seen
-            .iter()
-            .filter(|w| {
-                let key = mwm_core::title::strip_decoration(&w.title);
-                !w.nameless && !bound.values().any(|b| b.title == key)
-            })
-            .map(|w| w.title.clone())
-            .collect();
-        match mwm_core::diag::binding_note(
-            seen.len(),
-            bound.len(),
-            seen.iter().filter(|w| w.nameless).count(),
-            &unbound,
-            &tracker.unresolved(),
-        ) {
-            // Печатается на смену картины, а не каждый такт: такт секундный, и
-            // повторение одной и той же жалобы вытеснило бы из лога всё
-            // остальное за минуту. Смена — это другой состав непривязанных
-            // окон или другие заголовки у них, то есть ровно то, ради чего
-            // строку и читают.
+        // Тело такта целиком в своём пуле: у этого потока другого нет.
+        ax::pooled(|| {
+            // Настройки берутся один раз за оборот, а не по месту: иначе половина
+            // такта работала бы по старым флагам, половина по новым, и объяснить
+            // человеку увиденное было бы нечем.
             //
-            // Время здесь больше не ставится вручную: его несёт теперь каждая
-            // строка лога (`log::stamped`), и довод, стоявший на этом месте,
-            // оказался верен для всех — launchd отметок не ставит, а жалобу
-            // сводят с событием на другой машине (сон, разрыв, перезапуск).
-            Some(note) if last_diag.as_deref() != Some(note.as_str()) => {
-                mwm_log!("{note}");
-                last_diag = Some(note);
+            // Затеняет внешний `cfg` намеренно: всё, что ниже, обязано смотреть на
+            // свежие настройки, и «забыл переименовать» здесь означало бы тихо
+            // работающий по старому кусок такта.
+            let cfg = shared.get();
+            let features = cfg.features.clone();
+            // Ожидание вместо сна: просьба исполняется сразу, а не к следующему
+            // такту. Отсоединение канала (поток сервера умер) — тот же сон:
+            // `recv_timeout` на закрытом канале возвращается мгновенно, и без
+            // этой ветки такт превратился бы в горячий цикл.
+            match requests.recv_timeout(Duration::from_millis(cfg.tick_ms)) {
+                Ok(req) => {
+                    let mut pending = vec![req];
+                    // Разгребается вся очередь, а не одна просьба: иначе каждая
+                    // стоила бы полного такта с перечислением окон и, возможно,
+                    // походом за дампом по ssh.
+                    pending.extend(requests.try_iter().take(REQUEST_QUEUE));
+                    for req in pending {
+                        // Очередь вычитывается всегда, а исполняется по флагу:
+                        // невычитанные просьбы копились бы в канале и хлынули бы
+                        // все разом в тот момент, когда человек вернёт тумблер.
+                        if !features.requests {
+                            continue;
+                        }
+                        // `None` значит «раскладывать всё»: список свёрнутых
+                        // нужен раскладке, только когда их велено пропускать, и
+                        // пустой список вместо признака заставил бы каждую
+                        // просьбу выяснять, что именно значит «никого не
+                        // пропускаем».
+                        let skip = (!features.show_minimized).then_some(&minimized);
+                        let note = serve(&req, &mut tracker, &registry, &window_of, skip, &work);
+                        if let Some(note) = note {
+                            mwm_log!("{note}");
+                            *status.0.lock().unwrap() = note;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(cfg.tick_ms));
+                }
             }
-            Some(_) => {}
-            // Картина сошлась — прошлая жалоба забывается. Иначе следующая
-            // такая же потерялась бы как «уже говорил», а это была бы уже
-            // вторая поломка, а не та же самая.
-            None => last_diag = None,
-        }
-        // Снимок раскладки. Клон карты слотов (`tracker.slots_state()`) и
-        // список сессий (`sessions_of`) строятся каждый такт безусловно, а не
-        // только внутри ветки `decide` ниже, — ей самой нужен состав, чтобы
-        // решить, есть ли что писать. При секундном такте цена пренебрежима:
-        // слотов мало, а копия живёт один проход и тут же выбрасывается.
-        //
-        // Состав для ключа берётся из того же `sessions_of`, что соберёт и
-        // сам снимок, — а не из `tracker.open_session_ids()` отдельно.
-        // `sessions_of` пропускает привязанную сессию без координат (это её
-        // документированная норма), и раньше `key` считал её, а снимок — нет:
-        // при такой сессии `key` навсегда расходился с `last_key`
-        // (посчитанным по уже сохранённому снимку, где её тоже нет), и
-        // `decide` выдавал `Append` на каждом такте — двадцать снимков за
-        // двадцать секунд. Общий источник закрывает это по построению: что
-        // решило `decide`, то и уедет на диск.
-        //
-        // Выключенные снимки не считаются вовсе — ни ключ состава, ни дебаунс:
-        // считать дебаунс некому и не для чего, а вернув тумблер, человек
-        // получит первый снимок ровно тем же путём, что и при первом запуске.
-        if features.snapshots {
-            let open = tracker.open_session_ids();
-            let sessions = mwm_core::snapshots::sessions_of(&open, &tracker.slots_state());
-            let key = mwm_core::snapshots::composition_key(
-                &sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
-            );
-            let last_key = snaps
-                .first()
-                .map(|s| {
-                    mwm_core::snapshots::composition_key(
-                        &s.sessions.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                    )
+            // Ответ системы объявляется всем, кому он нужен, а не только этой
+            // ветке: по нему поток меню решает, показывать ли пункт «выдать
+            // разрешение». Спрашивать второй раз из того потока — значит позволить
+            // двум ответам разойтись.
+            let is_trusted = ax::trusted();
+            trusted.0.store(is_trusted, Ordering::Relaxed);
+            if !is_trusted {
+                *status.0.lock().unwrap() = "Accessibility not granted".to_string();
+                // Список окон уходит из меню вместе с разрешением: без него такт
+                // до окон не доходит вовсе, и оставшиеся пункты называли бы окна,
+                // про которые трекер уже ничего не знает.
+                windows.0.lock().unwrap().clear();
+                // Один раз на потерю разрешения, а не каждый такт: жалоба длинная,
+                // а такт секундный — в логе она вытеснила бы всё остальное за
+                // минуту. Латч сбрасывается ниже, когда разрешение снова есть, так
+                // что о повторной потере человек узнает снова.
+                if !told_untrusted {
+                    let exe = std::env::current_exe().ok();
+                    for line in mwm_core::permissions::accessibility_missing(exe.as_deref()).lines() {
+                        mwm_log!("{line}");
+                    }
+                    told_untrusted = true;
+                }
+                return;
+            }
+            told_untrusted = false;
+            let now = now_ms();
+            let seen = ax::list_windows(&mut registry, &cfg.terminals);
+            // Список незнакомых заголовков — с прошлого такта, и это правильно:
+            // за дампом идут до тика, а узнают о незнакомом заголовке из него.
+            // Отставание в один такт стоит секунды, а спрашивать дважды за оборот
+            // стоило бы второго ssh.
+            let wanted = !tracker.unresolved().is_empty();
+            // Просьба привязавшегося окна — с прошлого такта и по той же причине,
+            // что и `wanted`: за дампом идут до тика. Срока годности она не
+            // спрашивает — см. `Cache::get`.
+            let just_bound = !tracker.just_bound().is_empty();
+            let index = cache.get(&cfg, now, wanted, just_bound).clone();
+            tracker.tick(&seen, &index, now);
+            // Расстановка — здесь и только здесь: реестр окон не `Send` и живёт в
+            // этом потоке. Клампинг считается в момент расстановки, а не при
+            // запоминании: экраны могли смениться, пока сессия была закрыта.
+            let screens = ax::displays();
+            // Жалоба на расстановку копится до конца такта, а не пишется в трей
+            // сразу: итог такта ниже переписывает ту же ячейку целиком и затирал
+            // бы её в том же обороте. В stderr она оставалась, но трей —
+            // единственный канал, где человек видит отказ, не читая логов.
+            let mut place_note = String::new();
+            // Выключается только сама расстановка. Слоты продолжают вестись, и
+            // `state.json` продолжает писаться: иначе выключенный тумблер стирал бы
+            // человеку запомненные места, и вернувший его обратно не вернул бы их.
+            if features.placement {
+                for (window_id, want) in tracker.placements() {
+                    let target = mwm_core::geometry::clamp_to_displays(want, &screens);
+                    if let Err(e) = ax::place(&registry, window_id, target) {
+                        // Молчать нельзя: «поставил» и «не смог» отличаются только этим.
+                        mwm_log!("place failed: {e}");
+                        place_note = format!("place failed: {e}");
+                    }
+                }
+            }
+            let bound = tracker.bound();
+            // Подписи для меню собираются каждый такт, а не в ветке публикации:
+            // окна ведутся и тогда, когда посылка не удалась, и меню обязано
+            // показывать то, что ведёт трекер, а не то, что уехало читателю.
+            //
+            // Порядок — по подписи. `bound` разложен по идентификатору сессии, то
+            // есть по uuid: человеку это случайный порядок, вдобавок он менялся бы
+            // от такта к такту, стоит одному окну закрыться.
+            {
+                let mut labels: Vec<String> = bound
+                    .values()
+                    .map(|b| mwm_core::status::window_item_label(&b.title, &b.app))
+                    .collect();
+                labels.sort();
+                *windows.0.lock().unwrap() = labels;
+            }
+            // Сессия ↔ окно. Заголовок — единственное, что есть у обоих списков:
+            // `Seen` знает номер окна, `Bound` — сессию, и оба знают, как окно
+            // называется. У `Bound` заголовок уже очищен от значка состояния,
+            // поэтому и здесь он чистится перед сравнением.
+            window_of.clear();
+            for (sid, b) in &bound {
+                if let Some(w) = seen
+                    .iter()
+                    .find(|w| mwm_core::title::strip_decoration(&w.title) == b.title)
+                {
+                    window_of.insert(sid.clone(), w.id);
+                }
+            }
+            minimized.clear();
+            minimized.extend(seen.iter().filter(|w| w.minimized).map(|w| w.id));
+            // Считаются свёрнутые среди ведомых, а не среди всех виденных: под
+            // строкой состояния стоят пункты ведомых окон, и число, посчитанное по
+            // другому множеству, говорило бы не про тот список, который человек
+            // под ним видит. Признак берётся у привязки, а не у номера окна: то же
+            // значение уезжает читателю файлом окон, и второй счёт разошёлся бы с
+            // ним на первой же правке.
+            let minimized_tracked = bound.values().filter(|b| b.minimized).count();
+            // Окна, которые видно, но которые никому не достались. Правило
+            // совпадения то же, что у `window_of` строкой выше, и это не совпадение:
+            // «окно не нашло своей сессии» обязано значить ровно обратное тому, что
+            // значит «сессия нашла своё окно», иначе жалоба говорила бы о другом
+            // событии, чем то, на которое жалуются.
+            //
+            // Окно, назвавшееся именем приложения, потерянным не считается: про
+            // него платформа ничего не сказала (см. `Seen.nameless`), и такой такт
+            // трекер пропускает целиком. Считай их здесь — и каждое гашение экрана
+            // выглядело бы в логе поломкой, то есть жалоба приходила бы ровно на
+            // работающую починку.
+            let unbound: Vec<String> = seen
+                .iter()
+                .filter(|w| {
+                    let key = mwm_core::title::strip_decoration(&w.title);
+                    !w.nameless && !bound.values().any(|b| b.title == key)
                 })
-                .unwrap_or_default();
-            let decision = mwm_core::snapshots::decide(
-                &key, &last_key, &pending_key, pending_since_ms, now, cfg.snapshots_debounce_ms,
-            );
-            (pending_key, pending_since_ms) =
-                mwm_core::snapshots::track_composition(&key, &pending_key, pending_since_ms, now);
-            if let Some(d) = decision {
-                // Совпавший состав и координаты — не повод писать файл. `decide`
-                // отдаёт `Update` на каждом такте, пока состав не изменился, вне
-                // зависимости от того, сдвинулась ли хоть одна координата; сама
-                // запись — плата, а не решение, и её стоит нести, только когда
-                // содержимое действительно другое. Та же защита, что `take_dirty`
-                // даёт `state.json` строкой выше.
-                let unchanged = d == mwm_core::snapshots::Decision::Update
-                    && snaps.first().map(|s| &s.sessions) == Some(&sessions);
-                if !sessions.is_empty() && !unchanged {
-                    snaps = match d {
-                        mwm_core::snapshots::Decision::Append => mwm_core::snapshots::append(
-                            std::mem::take(&mut snaps),
-                            mwm_core::snapshots::snapshot_id(now / 1000),
-                            sessions,
-                            now / 1000,
-                            cfg.snapshots_keep,
-                        ),
-                        mwm_core::snapshots::Decision::Update => mwm_core::snapshots::update_last(
-                            std::mem::take(&mut snaps),
-                            sessions,
-                            now / 1000,
-                        ),
-                    };
-                    save_snapshots(&snapshots_path, &snaps);
-                }
-            }
-        }
-
-        // Одно значение на оба применения. Разойдись они — отпечаток не заметил
-        // бы смены флага, и файл окон дожил бы со старым `focus` до
-        // сердцебиения.
-        let listening = link.is_live();
-        let focus = listening && features.requests;
-
-        let print = fingerprint(&bound, focus);
-
-        // Сигнал пикеру этой машины. Своё правило записи, а не гейт файла
-        // окон: у того сердцебиение в полминуты, и оно будило бы скрытый пикер
-        // впустую.
-        let signal = mwm_core::publish::signal_print(&bound, focus);
-        if last_signal.as_deref() != Some(signal.as_str()) {
-            match write_tracker_signal(&signal, &cfg.host, pid, now) {
-                Ok(()) => last_signal = Some(signal),
-                Err(e) => mwm_log!("signal write failed: {e}"),
-            }
-        }
-
-        // Ошибка чтения дампа и ошибка записи файла окон — про разные машины
-        // и разные починки, и одна не должна прятать другую. Без этой строки
-        // трекер с нечитаемым дампом выглядел бы неотличимо от трекера, у
-        // которого просто нет сессий для привязки: публикация могла бы идти
-        // исправно (`deliver::send` про дамп ничего не знает), а привязки —
-        // не случаться никогда, молча.
-        let fetch_note = cache
-            .last_error
-            .as_deref()
-            .map_or_else(String::new, |e| format!("index fetch failed: {e}"));
-
-        // Отдельно от удалённой: чинят их в разных местах — ту на машине
-        // агрегатора, эту у себя, — и одна, спрятавшая другую, отправила бы
-        // человека не туда. Отсутствующий местный дамп сюда не попадает
-        // вовсе: это честно выключенная половина, а не отказ.
-        let local_fetch_note = cache
-            .local_error
-            .as_deref()
-            .map_or_else(String::new, |e| format!("local index unreadable: {e}"));
-
-        // Файл состояния пишется с `fsync`, и писать его на каждом такте —
-        // плата за то, что не изменилось.
-        if tracker.take_dirty() {
-            if let Err(e) = mwm_core::state::write_atomic(
-                &state_path,
-                &mwm_core::state::state_json(&tracker.slots_state()),
+                .map(|w| w.title.clone())
+                .collect();
+            match mwm_core::diag::binding_note(
+                seen.len(),
+                bound.len(),
+                seen.iter().filter(|w| w.nameless).count(),
+                &unbound,
+                &tracker.unresolved(),
             ) {
-                mwm_log!("state write failed: {e}");
+                // Печатается на смену картины, а не каждый такт: такт секундный, и
+                // повторение одной и той же жалобы вытеснило бы из лога всё
+                // остальное за минуту. Смена — это другой состав непривязанных
+                // окон или другие заголовки у них, то есть ровно то, ради чего
+                // строку и читают.
+                //
+                // Время здесь больше не ставится вручную: его несёт теперь каждая
+                // строка лога (`log::stamped`), и довод, стоявший на этом месте,
+                // оказался верен для всех — launchd отметок не ставит, а жалобу
+                // сводят с событием на другой машине (сон, разрыв, перезапуск).
+                Some(note) if last_diag.as_deref() != Some(note.as_str()) => {
+                    mwm_log!("{note}");
+                    last_diag = Some(note);
+                }
+                Some(_) => {}
+                // Картина сошлась — прошлая жалоба забывается. Иначе следующая
+                // такая же потерялась бы как «уже говорил», а это была бы уже
+                // вторая поломка, а не та же самая.
+                None => last_diag = None,
             }
-        }
+            // Снимок раскладки. Клон карты слотов (`tracker.slots_state()`) и
+            // список сессий (`sessions_of`) строятся каждый такт безусловно, а не
+            // только внутри ветки `decide` ниже, — ей самой нужен состав, чтобы
+            // решить, есть ли что писать. При секундном такте цена пренебрежима:
+            // слотов мало, а копия живёт один проход и тут же выбрасывается.
+            //
+            // Состав для ключа берётся из того же `sessions_of`, что соберёт и
+            // сам снимок, — а не из `tracker.open_session_ids()` отдельно.
+            // `sessions_of` пропускает привязанную сессию без координат (это её
+            // документированная норма), и раньше `key` считал её, а снимок — нет:
+            // при такой сессии `key` навсегда расходился с `last_key`
+            // (посчитанным по уже сохранённому снимку, где её тоже нет), и
+            // `decide` выдавал `Append` на каждом такте — двадцать снимков за
+            // двадцать секунд. Общий источник закрывает это по построению: что
+            // решило `decide`, то и уедет на диск.
+            //
+            // Выключенные снимки не считаются вовсе — ни ключ состава, ни дебаунс:
+            // считать дебаунс некому и не для чего, а вернув тумблер, человек
+            // получит первый снимок ровно тем же путём, что и при первом запуске.
+            if features.snapshots {
+                let open = tracker.open_session_ids();
+                let sessions = mwm_core::snapshots::sessions_of(&open, &tracker.slots_state());
+                let key = mwm_core::snapshots::composition_key(
+                    &sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+                );
+                let last_key = snaps
+                    .first()
+                    .map(|s| {
+                        mwm_core::snapshots::composition_key(
+                            &s.sessions.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let decision = mwm_core::snapshots::decide(
+                    &key, &last_key, &pending_key, pending_since_ms, now, cfg.snapshots_debounce_ms,
+                );
+                (pending_key, pending_since_ms) =
+                    mwm_core::snapshots::track_composition(&key, &pending_key, pending_since_ms, now);
+                if let Some(d) = decision {
+                    // Совпавший состав и координаты — не повод писать файл. `decide`
+                    // отдаёт `Update` на каждом такте, пока состав не изменился, вне
+                    // зависимости от того, сдвинулась ли хоть одна координата; сама
+                    // запись — плата, а не решение, и её стоит нести, только когда
+                    // содержимое действительно другое. Та же защита, что `take_dirty`
+                    // даёт `state.json` строкой выше.
+                    let unchanged = d == mwm_core::snapshots::Decision::Update
+                        && snaps.first().map(|s| &s.sessions) == Some(&sessions);
+                    if !sessions.is_empty() && !unchanged {
+                        snaps = match d {
+                            mwm_core::snapshots::Decision::Append => mwm_core::snapshots::append(
+                                std::mem::take(&mut snaps),
+                                mwm_core::snapshots::snapshot_id(now / 1000),
+                                sessions,
+                                now / 1000,
+                                cfg.snapshots_keep,
+                            ),
+                            mwm_core::snapshots::Decision::Update => mwm_core::snapshots::update_last(
+                                std::mem::take(&mut snaps),
+                                sessions,
+                                now / 1000,
+                            ),
+                        };
+                        save_snapshots(&snapshots_path, &snaps);
+                    }
+                }
+            }
 
-        let input_at = last_input_at(now, user_idle::since_input());
-        if should_write(&print, last_print.as_deref(), last_write_ms, now, input_at, last_published_input) {
-            // Снимки едут в build_file, но в fingerprint не входят: тот их не
-            // видит, и should_write не отличит «появился снимок» от «ничего не
-            // изменилось». Решение — оставить как есть: HEARTBEAT_MS (полминуты)
-            // перепишет файл не позже чем через полминуты, а снимок, чтобы
-            // родиться, отстоял минуту дебаунса, — опоздание вдвое меньше того,
-            // что уже потрачено на его рождение.
-            let payload = build_file(
-                &bound,
-                &cfg.host,
-                pid,
-                now,
-                focus,
-                // Порт — тот, что слушается на самом деле, а не из свежего
-                // конфига: новый порт действует только после перезапуска.
-                listening.then_some((link.port, cfg.http_host.as_str())),
-                // Выключенные снимки не только не пишутся на диск, но и не
-                // публикуются: иначе пикер показывал бы в `^S` раскладки,
-                // которые эта машина больше не ведёт.
-                if features.snapshots { &snaps } else { &[] },
-                input_at,
-            );
-            // Второй адрес — свой же каталог: там файл читает агрегатор этой
-            // машины, и только оттуда окно доедет до сессии, которая работает
-            // здесь. Отказ этой записи не отменяет удачи первой и наоборот:
-            // адреса разные, читатели разные, и общий отказ на двоих скрыл бы
-            // от человека, какая половина цела.
-            let local_note = if features.local_source {
-                match deliver::write_local(&local_windows_dir, &cfg.host, &payload) {
-                    Ok(()) => String::new(),
-                    Err(e) => format!("local publish failed: {e}"),
-                }
-            } else {
-                String::new()
-            };
-            let notes = [
-                place_note.as_str(),
-                fetch_note.as_str(),
-                local_fetch_note.as_str(),
-                local_note.as_str(),
-            ];
-            match deliver::send(&cfg, &payload) {
-                Ok(()) => {
-                    last_print = Some(print);
-                    last_write_ms = now;
-                    last_published_input = input_at;
-                    let base = mwm_core::status::tracked_line(bound.len(), minimized_tracked);
-                    *status.0.lock().unwrap() = mwm_core::status::status_line(&base, &notes);
-                }
-                // Ничего не копится: следующая посылка везёт текущее состояние
-                // целиком, а протухший файл читатель отбрасывает сам.
-                Err(e) => {
-                    let base = format!("publish failed: {e}");
-                    *status.0.lock().unwrap() = mwm_core::status::status_line(&base, &notes);
+            // Одно значение на оба применения. Разойдись они — отпечаток не заметил
+            // бы смены флага, и файл окон дожил бы со старым `focus` до
+            // сердцебиения.
+            let listening = link.is_live();
+            let focus = listening && features.requests;
+
+            let print = fingerprint(&bound, focus);
+
+            // Сигнал пикеру этой машины. Своё правило записи, а не гейт файла
+            // окон: у того сердцебиение в полминуты, и оно будило бы скрытый пикер
+            // впустую.
+            let signal = mwm_core::publish::signal_print(&bound, focus);
+            if last_signal.as_deref() != Some(signal.as_str()) {
+                match write_tracker_signal(&signal, &cfg.host, pid, now) {
+                    Ok(()) => last_signal = Some(signal),
+                    Err(e) => mwm_log!("signal write failed: {e}"),
                 }
             }
-        } else if !place_note.is_empty()
-            || !fetch_note.is_empty()
-            || !local_fetch_note.is_empty()
-        {
-            // Расклад не менялся, публикации в этом такте не было — но отказ
-            // расстановки и ошибка чтения дампа не должны ждать следующей
-            // записи файла, до неё может быть далеко (или не наступить вовсе,
-            // пока отпечаток не сдвинется).
-            let base = mwm_core::status::tracked_line(bound.len(), minimized_tracked);
-            *status.0.lock().unwrap() = mwm_core::status::status_line(
-                &base,
-                &[place_note.as_str(), fetch_note.as_str(), local_fetch_note.as_str()],
-            );
-        }
+
+            // Ошибка чтения дампа и ошибка записи файла окон — про разные машины
+            // и разные починки, и одна не должна прятать другую. Без этой строки
+            // трекер с нечитаемым дампом выглядел бы неотличимо от трекера, у
+            // которого просто нет сессий для привязки: публикация могла бы идти
+            // исправно (`deliver::send` про дамп ничего не знает), а привязки —
+            // не случаться никогда, молча.
+            let fetch_note = cache
+                .last_error
+                .as_deref()
+                .map_or_else(String::new, |e| format!("index fetch failed: {e}"));
+
+            // Отдельно от удалённой: чинят их в разных местах — ту на машине
+            // агрегатора, эту у себя, — и одна, спрятавшая другую, отправила бы
+            // человека не туда. Отсутствующий местный дамп сюда не попадает
+            // вовсе: это честно выключенная половина, а не отказ.
+            let local_fetch_note = cache
+                .local_error
+                .as_deref()
+                .map_or_else(String::new, |e| format!("local index unreadable: {e}"));
+
+            // Файл состояния пишется с `fsync`, и писать его на каждом такте —
+            // плата за то, что не изменилось.
+            if tracker.take_dirty() {
+                if let Err(e) = mwm_core::state::write_atomic(
+                    &state_path,
+                    &mwm_core::state::state_json(&tracker.slots_state()),
+                ) {
+                    mwm_log!("state write failed: {e}");
+                }
+            }
+
+            let input_at = last_input_at(now, user_idle::since_input());
+            if should_write(&print, last_print.as_deref(), last_write_ms, now, input_at, last_published_input) {
+                // Снимки едут в build_file, но в fingerprint не входят: тот их не
+                // видит, и should_write не отличит «появился снимок» от «ничего не
+                // изменилось». Решение — оставить как есть: HEARTBEAT_MS (полминуты)
+                // перепишет файл не позже чем через полминуты, а снимок, чтобы
+                // родиться, отстоял минуту дебаунса, — опоздание вдвое меньше того,
+                // что уже потрачено на его рождение.
+                let payload = build_file(
+                    &bound,
+                    &cfg.host,
+                    pid,
+                    now,
+                    focus,
+                    // Порт — тот, что слушается на самом деле, а не из свежего
+                    // конфига: новый порт действует только после перезапуска.
+                    listening.then_some((link.port, cfg.http_host.as_str())),
+                    // Выключенные снимки не только не пишутся на диск, но и не
+                    // публикуются: иначе пикер показывал бы в `^S` раскладки,
+                    // которые эта машина больше не ведёт.
+                    if features.snapshots { &snaps } else { &[] },
+                    input_at,
+                );
+                // Второй адрес — свой же каталог: там файл читает агрегатор этой
+                // машины, и только оттуда окно доедет до сессии, которая работает
+                // здесь. Отказ этой записи не отменяет удачи первой и наоборот:
+                // адреса разные, читатели разные, и общий отказ на двоих скрыл бы
+                // от человека, какая половина цела.
+                let local_note = if features.local_source {
+                    match deliver::write_local(&local_windows_dir, &cfg.host, &payload) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("local publish failed: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                let notes = [
+                    place_note.as_str(),
+                    fetch_note.as_str(),
+                    local_fetch_note.as_str(),
+                    local_note.as_str(),
+                ];
+                match deliver::send(&cfg, &payload) {
+                    Ok(()) => {
+                        last_print = Some(print);
+                        last_write_ms = now;
+                        last_published_input = input_at;
+                        let base = mwm_core::status::tracked_line(bound.len(), minimized_tracked);
+                        *status.0.lock().unwrap() = mwm_core::status::status_line(&base, &notes);
+                    }
+                    // Ничего не копится: следующая посылка везёт текущее состояние
+                    // целиком, а протухший файл читатель отбрасывает сам.
+                    Err(e) => {
+                        let base = format!("publish failed: {e}");
+                        *status.0.lock().unwrap() = mwm_core::status::status_line(&base, &notes);
+                    }
+                }
+            } else if !place_note.is_empty()
+                || !fetch_note.is_empty()
+                || !local_fetch_note.is_empty()
+            {
+                // Расклад не менялся, публикации в этом такте не было — но отказ
+                // расстановки и ошибка чтения дампа не должны ждать следующей
+                // записи файла, до неё может быть далеко (или не наступить вовсе,
+                // пока отпечаток не сдвинется).
+                let base = mwm_core::status::tracked_line(bound.len(), minimized_tracked);
+                *status.0.lock().unwrap() = mwm_core::status::status_line(
+                    &base,
+                    &[place_note.as_str(), fetch_note.as_str(), local_fetch_note.as_str()],
+                );
+            }
+        });
     }
 }
 
@@ -1643,7 +1646,7 @@ mod tests {
         // После отказа отметка прежняя - иначе вернувшийся за комп ждал бы
         // сердцебиения, а не следующего такта.
         let src = tracker_source();
-        let ok = src.find("Ok(()) => {\n                    last_print").expect("ветка удачи");
+        let ok = src.find("Ok(()) => {\n                        last_print").expect("ветка удачи");
         let mark = src.find("last_published_input = input_at;").expect("отметка ставится");
         let err = src[ok..].find("Err(e) =>").expect("ветка отказа") + ok;
         assert!(ok < mark && mark < err, "отметка ставится только в ветке удачи");
@@ -1655,7 +1658,8 @@ mod tests {
         // называли бы окна, про которые трекер уже ничего не знает.
         let src = tracker_source();
         let branch = src.split("if !is_trusted {").nth(1).unwrap_or("");
-        let head = branch.split("continue;").next().unwrap_or("");
+        // `return`, а не `continue`: такт - замыкание внутри `ax::pooled`.
+        let head = branch.split("return;").next().unwrap_or("");
         assert!(
             head.contains("windows.0.lock().unwrap().clear()"),
             "потеря разрешения обязана убирать список окон из меню"

@@ -95,6 +95,15 @@ mod imp {
         }
     }
 
+    /// Выполнить `f` в своём пуле автоосвобождения.
+    ///
+    /// У потока, заведённого `std::thread`, пула нет: всё, что AppKit отдаёт
+    /// автоосвобождаемым (`runningApplications` и строки из него), копилось бы
+    /// до конца процесса. Так служба и набирала по 2 МБ в минуту.
+    pub fn pooled<T>(f: impl FnOnce() -> T) -> T {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+
     /// Заголовки окон всех запущенных терминалов из списка.
     pub fn list_windows(reg: &mut Registry, bundle_ids: &[String]) -> Vec<Seen> {
         let mut out = Vec::new();
@@ -545,6 +554,7 @@ mod imp {
     #[derive(Default)]
     pub struct Registry;
     pub fn trusted() -> bool { false }
+    pub fn pooled<T>(f: impl FnOnce() -> T) -> T { f() }
     pub fn prompt_for_trust() {}
     pub fn list_windows(_reg: &mut Registry, _bundle_ids: &[String]) -> Vec<Seen> { Vec::new() }
     pub fn raise(_reg: &Registry, _window_id: u64) -> Result<(), String> {
@@ -566,5 +576,5 @@ mod imp {
 
 pub use imp::{
     activate_self, bring_to_front, displays, list_windows, main_display, main_work_area, place,
-    prompt_for_trust, raise, trusted, Registry,
+    pooled, prompt_for_trust, raise, trusted, Registry,
 };

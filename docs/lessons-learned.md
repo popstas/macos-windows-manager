@@ -103,6 +103,13 @@ namesake, so the fallback counts as a first binding (`just_bound`): the dump is
 re-fetched unconditionally, and if the working session is in it, the next tick
 moves the window there through the index branch.
 
+**A thread started with `std::thread::spawn` has no autorelease pool.**
+The tracker calls `runningApplications()` every tick from its own thread, so
+every autoreleased object stayed for the life of the process: the service grew
+by about 2 MB a minute, `heap` showed millions of `NSRunningApplication`. The
+whole tick now runs inside `ax::pooled`. A new thread that talks to AppKit or
+Foundation needs the same.
+
 ## Signing and permissions
 
 **An unsigned binary loses its Accessibility permission on every build.** The
